@@ -21,7 +21,6 @@ use crate::link::{encode_frame, Deframer};
 pub(super) const NODE_NUM: u32 = 0xaaaa_0001;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // `at` is read by the split tests
 pub(super) struct Received {
     pub conn: usize,
     pub msg: ToRadio,
@@ -34,7 +33,6 @@ pub(super) struct FakeNode {
     pub received: Arc<Mutex<Vec<Received>>>,
     pub accepted: Arc<AtomicUsize>,
     /// (connection index, when the peer closed it)
-    #[allow(dead_code)] // read by the split tests
     pub closed: Arc<Mutex<Vec<(usize, Instant)>>>,
     inject: broadcast::Sender<Vec<u8>>,
     kill: broadcast::Sender<()>,
@@ -45,6 +43,17 @@ pub(super) struct FakeNode {
 impl FakeNode {
     pub async fn start() -> Self {
         Self::bind("127.0.0.1:0").await
+    }
+
+    /// Bind a specific address, retrying while a just-stopped node releases it.
+    pub async fn rebind(addr: &str) -> Self {
+        for _ in 0..40 {
+            if TcpListener::bind(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Self::bind(addr).await
     }
 
     pub async fn bind(addr: &str) -> Self {
@@ -354,4 +363,155 @@ fn text_packet_matches_what_the_crate_built() {
         panic!("decoded expected")
     };
     assert_eq!(d.reply_id, 0);
+}
+
+fn split_config(read: &FakeNode, write: &FakeNode) -> Arc<Config> {
+    let (read_addr, write_addr) = (read.addr.clone(), write.addr.clone());
+    lab_config(move |c| {
+        c.connection.address = write_addr;
+        c.connection.read_address = Some(read_addr);
+        c.connection.write_linger_secs = 1;
+    })
+}
+
+#[tokio::test]
+async fn split_topology_reads_on_one_link_and_opens_one_write_connection_per_burst() {
+    let read = FakeNode::start().await;
+    let write = FakeNode::start().await;
+    let bot = start_bot(split_config(&read, &write));
+
+    wait_until("read handshake", Duration::from_secs(5), || {
+        read.want_configs().len() == 1 && bot.local_node_id.load(Ordering::Relaxed) == NODE_NUM
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        write.accepted.load(Ordering::SeqCst),
+        0,
+        "no write link while idle"
+    );
+
+    queue_and_wake(&bot, &read, broadcast_text("one"));
+    wait_until("write delivery", Duration::from_secs(5), || {
+        write.packets().len() == 1
+    })
+    .await;
+    let sent = write.packets()[0].clone();
+    assert_eq!(packet_text(&sent), "one");
+    assert_eq!(write.accepted.load(Ordering::SeqCst), 1);
+    assert!(
+        write.want_configs().is_empty(),
+        "write link does no handshake"
+    );
+    assert!(read.packets().is_empty(), "never write on the read link");
+
+    // Whatever arrives on the write link is not ingested.
+    write.send_to_all(&text_from_mesh(0x1234, 1, "on the write link"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(bot.db.message_count("in").unwrap(), 0);
+    read.send_to_all(&text_from_mesh(0x1234, 2, "on the read link"));
+    wait_until("read ingest", Duration::from_secs(5), || {
+        bot.db.message_count("in").unwrap() == 1
+    })
+    .await;
+
+    // The write link closes about write_linger_secs (1 s) after the send.
+    wait_until("write link closed", Duration::from_secs(5), || {
+        !write.closed.lock().unwrap().is_empty()
+    })
+    .await;
+    let lingered = write.closed.lock().unwrap()[0].1.duration_since(sent.at);
+    assert!(
+        lingered >= Duration::from_millis(900) && lingered <= Duration::from_millis(2500),
+        "lingered {lingered:?}"
+    );
+
+    // A second message opens a second connection; the read link was never touched.
+    queue_and_wake(&bot, &read, broadcast_text("two"));
+    wait_until("second delivery", Duration::from_secs(5), || {
+        write.packets().len() == 2
+    })
+    .await;
+    assert_eq!(write.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(read.accepted.load(Ordering::SeqCst), 1);
+    assert!(read.closed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_write_refusal_keeps_the_message_and_retries_while_the_read_link_stays_up() {
+    let read = FakeNode::start().await;
+    let write = FakeNode::start().await;
+    let write_addr = write.addr.clone();
+    write.shutdown();
+    let bot = start_bot(split_config(&read, &write));
+    wait_until("read handshake", Duration::from_secs(5), || {
+        read.want_configs().len() == 1
+    })
+    .await;
+
+    queue_and_wake(&bot, &read, broadcast_text("patient"));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(bot.outgoing.snapshot().len(), 1, "message stays queued");
+    assert_eq!(bot.db.message_count("out").unwrap(), 0);
+    assert_eq!(read.accepted.load(Ordering::SeqCst), 1);
+    assert!(
+        read.closed.lock().unwrap().is_empty(),
+        "read link untouched"
+    );
+
+    let write = FakeNode::rebind(&write_addr).await;
+    wait_until(
+        "delivery after the write node returns",
+        Duration::from_secs(8),
+        || write.packets().len() == 1,
+    )
+    .await;
+    assert_eq!(packet_text(&write.packets()[0]), "patient");
+    wait_until("queue drained", Duration::from_secs(2), || {
+        bot.outgoing.is_empty()
+    })
+    .await;
+    assert_eq!(read.accepted.load(Ordering::SeqCst), 1);
+    assert!(read.closed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_read_drop_reconnects_while_a_pending_write_still_goes_out() {
+    let read = FakeNode::start().await;
+    let write = FakeNode::start().await;
+    let (read_addr, write_addr) = (read.addr.clone(), write.addr.clone());
+    write.shutdown();
+    let bot = start_bot(split_config(&read, &write));
+    wait_until("read handshake", Duration::from_secs(5), || {
+        read.want_configs().len() == 1
+    })
+    .await;
+
+    // The write is stuck (write node is down) and the read node goes away too.
+    queue_and_wake(&bot, &read, broadcast_text("through the outage"));
+    read.shutdown();
+    wait_until("read link dropped", Duration::from_secs(5), || {
+        !read.closed.lock().unwrap().is_empty()
+    })
+    .await;
+
+    // Write node returns while the read link is still down: the message goes out.
+    let write = FakeNode::rebind(&write_addr).await;
+    wait_until("write while read is down", Duration::from_secs(8), || {
+        write.packets().len() == 1
+    })
+    .await;
+    assert_eq!(packet_text(&write.packets()[0]), "through the outage");
+
+    // Read node returns: the bot reconnects and handshakes again.
+    let read = FakeNode::rebind(&read_addr).await;
+    wait_until("read reconnect", Duration::from_secs(8), || {
+        read.want_configs().len() == 1
+    })
+    .await;
+    read.send_to_all(&text_from_mesh(0x1234, 3, "back"));
+    wait_until("ingest after reconnect", Duration::from_secs(5), || {
+        bot.db.message_count("in").unwrap() == 1
+    })
+    .await;
 }
