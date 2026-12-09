@@ -14,7 +14,8 @@ fn test_config() -> Config {
     Config {
         connection: ConnectionConfig {
             address: "127.0.0.1:4403".to_string(),
-            reconnect_delay_secs: 5,
+            reconnect_delay_secs: None,
+            reconnect_max_delay_secs: 60,
         },
         bot: BotConfig {
             name: "TestBot".to_string(),

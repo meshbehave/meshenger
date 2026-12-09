@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::module::ModuleRegistry;
 
+mod backoff;
 mod bridge_state;
 mod command_handler;
 mod dashboard_notifier;

@@ -136,12 +136,26 @@ pub struct DiscordConfig {
 #[derive(Debug, Deserialize)]
 pub struct ConnectionConfig {
     pub address: String,
-    #[serde(default = "default_reconnect_delay")]
-    pub reconnect_delay_secs: u64,
+    /// Deprecated. Old configs set this; when present it replaces `reconnect_max_delay_secs`.
+    #[serde(default)]
+    pub reconnect_delay_secs: Option<u64>,
+    /// Upper bound of the exponential reconnect delay (1 s, 2 s, 4 s, ...).
+    #[serde(default = "default_reconnect_max_delay")]
+    pub reconnect_max_delay_secs: u64,
 }
 
-fn default_reconnect_delay() -> u64 {
-    5
+fn default_reconnect_max_delay() -> u64 {
+    60
+}
+
+impl ConnectionConfig {
+    /// Cap for the reconnect delay, honoring the deprecated `reconnect_delay_secs`.
+    pub fn reconnect_cap(&self) -> std::time::Duration {
+        let secs = self
+            .reconnect_delay_secs
+            .unwrap_or(self.reconnect_max_delay_secs);
+        std::time::Duration::from_secs(secs.max(1))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,10 +235,42 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let content = std::fs::read_to_string(path)?;
         let config: Config = toml::from_str(&content)?;
+        if config.connection.reconnect_delay_secs.is_some() {
+            log::warn!(
+                "[connection] reconnect_delay_secs is deprecated; it now caps the exponential backoff. Use reconnect_max_delay_secs"
+            );
+        }
         Ok(config)
     }
 
     pub fn is_module_enabled(&self, name: &str) -> bool {
         self.modules.get(name).map(|m| m.enabled).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(toml_text: &str) -> ConnectionConfig {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn reconnect_cap_defaults_to_60s() {
+        let c = conn("address = \"h:4403\"");
+        assert_eq!(c.reconnect_cap(), std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn deprecated_reconnect_delay_becomes_the_cap() {
+        let c = conn("address = \"h:4403\"\nreconnect_delay_secs = 5");
+        assert_eq!(c.reconnect_cap(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn explicit_max_delay_is_used() {
+        let c = conn("address = \"h:4403\"\nreconnect_max_delay_secs = 20");
+        assert_eq!(c.reconnect_cap(), std::time::Duration::from_secs(20));
     }
 }

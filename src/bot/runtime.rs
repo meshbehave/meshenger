@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use super::backoff::Backoff;
 use super::*;
 
 #[derive(Debug)]
@@ -103,10 +104,11 @@ where
 
 impl Bot {
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let reconnect_delay =
-            std::time::Duration::from_secs(self.config.connection.reconnect_delay_secs);
+        let mut backoff = Backoff::new(self.config.connection.reconnect_cap());
+        let mut rng = rand::thread_rng();
 
         loop {
+            let started = std::time::Instant::now();
             match self.connect_and_run().await {
                 Ok(()) => {
                     log::warn!("Connection closed cleanly");
@@ -116,8 +118,10 @@ impl Bot {
                 }
             }
 
-            log::info!("Reconnecting in {} seconds...", reconnect_delay.as_secs());
-            tokio::time::sleep(reconnect_delay).await;
+            backoff.on_connected_for(started.elapsed());
+            let delay = backoff.next_delay(&mut rng);
+            log::info!("Reconnecting in {:.1} seconds...", delay.as_secs_f64());
+            tokio::time::sleep(delay).await;
         }
     }
 
