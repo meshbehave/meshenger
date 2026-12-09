@@ -10,12 +10,11 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::backoff::Backoff;
-use super::writer::Writer;
+use super::writer::{WriteHandle, Writer};
 use super::*;
-use crate::link::{self, Handshake, Link};
+use crate::config::Topology;
+use crate::link::{self, Handshake, Link, HEARTBEAT_EVERY};
 
-/// How often a link pings the node. Well under the proxy's 15 minute idle kick.
-const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 /// How long to wait for `my_info` after the handshake.
 const MY_INFO_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -79,12 +78,53 @@ where
 
 impl Bot {
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let address = &self.config.connection.address;
+        match self.config.connection.topology() {
+            Topology::Single { addr } => self.run_reader(&addr, None).await,
+            Topology::Split {
+                read_addr,
+                write_addr,
+            } => {
+                log::info!(
+                    "Split topology: reading from {}, writing to {} on demand",
+                    read_addr,
+                    write_addr
+                );
+                let writer = Writer::OnDemand(WriteHandle::spawn(
+                    write_addr,
+                    Duration::from_secs(self.config.connection.write_linger_secs),
+                    self.config.connection.reconnect_cap(),
+                    self.outgoing.depth_handle(),
+                ));
+                self.run_reader(&read_addr, Some(writer)).await
+            }
+        }
+    }
+
+    /// Keeps one read link up for the life of the process, reconnecting with backoff.
+    /// `split_writer` is the on-demand writer; without it writes share the read link.
+    async fn run_reader(
+        &self,
+        address: &str,
+        mut split_writer: Option<Writer>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut backoff = Backoff::new(self.config.connection.reconnect_cap());
         let mut rng = StdRng::from_entropy();
+        let mut delay: Option<Duration> = None;
 
         loop {
-            match self.connect_read(address).await {
+            let connect = async {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                self.connect_read(address).await
+            };
+            // While the read link is down, queued messages still go out on the write link.
+            let connected = match split_writer.as_mut() {
+                Some(writer) => self.send_queue_while(writer, connect).await,
+                None => connect.await,
+            };
+
+            match connected {
                 Ok((link, my_node_id)) => {
                     let opened_at = link.opened_at;
                     let Link {
@@ -92,11 +132,15 @@ impl Bot {
                         mut from_radio,
                         ..
                     } = link;
-                    let mut writer = Writer::Shared(to_radio);
-                    match self
-                        .event_loop(my_node_id, &mut from_radio, &mut writer)
-                        .await
-                    {
+                    let mut shared;
+                    let writer = match split_writer.as_mut() {
+                        Some(writer) => writer,
+                        None => {
+                            shared = Writer::Shared(to_radio);
+                            &mut shared
+                        }
+                    };
+                    match self.event_loop(my_node_id, &mut from_radio, writer).await {
                         Ok(()) => log::warn!("Connection closed cleanly"),
                         Err(e) => log::error!("Connection error: {}", e),
                     }
@@ -105,9 +149,33 @@ impl Bot {
                 Err(e) => log::error!("Connection error: {}", e),
             }
 
-            let delay = backoff.next_delay(&mut rng);
-            log::info!("Reconnecting in {:.1} seconds...", delay.as_secs_f64());
-            tokio::time::sleep(delay).await;
+            let next = backoff.next_delay(&mut rng);
+            log::info!("Reconnecting in {:.1} seconds...", next.as_secs_f64());
+            delay = Some(next);
+        }
+    }
+
+    /// Drives `fut` to completion while draining the outgoing queue through `writer`.
+    async fn send_queue_while<F: std::future::Future>(
+        &self,
+        writer: &mut Writer,
+        fut: F,
+    ) -> F::Output {
+        tokio::pin!(fut);
+        let send_delay = std::time::Duration::from_millis(self.config.bot.send_delay_ms);
+        let send_timer = tokio::time::sleep(send_delay);
+        tokio::pin!(send_timer);
+
+        loop {
+            let queue_has_messages = !self.outgoing.is_empty();
+            tokio::select! {
+                out = &mut fut => return out,
+                _ = &mut send_timer, if queue_has_messages => {
+                    let wait = self.send_next_queued_message(writer).await;
+                    self.notify_dashboard();
+                    send_timer.as_mut().reset(tokio::time::Instant::now() + send_delay.max(wait));
+                }
+            }
         }
     }
 

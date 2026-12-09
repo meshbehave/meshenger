@@ -19,6 +19,8 @@ const START2: u8 = 0xc3;
 const HEADER_LEN: usize = 4;
 pub const MAX_PAYLOAD: usize = 512;
 
+/// How often a link pings the node. Well under the proxy's 15 minute idle kick.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TO_RADIO_CAPACITY: usize = 64;
@@ -38,7 +40,6 @@ pub enum Handshake {
     /// Send `want_config_id = n` right after connecting.
     WantConfig(u32),
     /// Send nothing. Write-only use through the proxy's read-write port.
-    #[allow(dead_code)] // used by the split write link
     None,
 }
 

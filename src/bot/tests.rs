@@ -14,6 +14,8 @@ pub(super) fn test_config() -> Config {
     Config {
         connection: ConnectionConfig {
             address: "127.0.0.1:4403".to_string(),
+            read_address: None,
+            write_linger_secs: 3,
             reconnect_delay_secs: None,
             reconnect_max_delay_secs: 60,
         },

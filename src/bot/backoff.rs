@@ -42,6 +42,12 @@ impl Backoff {
             self.attempt = 0;
         }
     }
+
+    /// Reset unconditionally. For links that are short-lived by design (the on-demand write link),
+    /// where a delivered message, not 30 s of uptime, shows the path works.
+    pub(super) fn reset(&mut self) {
+        self.attempt = 0;
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +113,17 @@ mod tests {
         b.on_connected_for(secs(29));
         within(b.next_delay(&mut rng), 16);
         b.on_connected_for(secs(30));
+        within(b.next_delay(&mut rng), 1);
+    }
+
+    #[test]
+    fn reset_starts_over() {
+        let mut b = Backoff::new(DEFAULT_CAP);
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..5 {
+            b.next_delay(&mut rng);
+        }
+        b.reset();
         within(b.next_delay(&mut rng), 1);
     }
 
