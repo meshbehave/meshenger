@@ -1,6 +1,3 @@
-// Wired in by the next commit.
-#![allow(dead_code)]
-
 //! One TCP connection to a Meshtastic stream API (a node, or phoneapi-proxy).
 //!
 //! A single task owns the socket. Dropping the [`Link`] ends that task, which closes the socket,
@@ -41,6 +38,7 @@ pub enum Handshake {
     /// Send `want_config_id = n` right after connecting.
     WantConfig(u32),
     /// Send nothing. Write-only use through the proxy's read-write port.
+    #[allow(dead_code)] // used by the split write link
     None,
 }
 

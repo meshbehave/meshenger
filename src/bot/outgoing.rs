@@ -1,16 +1,17 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use meshtastic::packet::PacketDestination;
 use meshtastic::protobufs;
 use meshtastic::types::{MeshChannel, NodeId};
-use meshtastic::utils::generate_rand_id;
+use meshtastic::utils::{current_epoch_secs_u32, generate_rand_id};
 use meshtastic::Message;
 
 use crate::message::{Destination, MessageContext, Response};
 
-use super::runtime::BotPacketRouter;
+use super::writer::Writer;
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,12 @@ impl OutgoingQueue {
 
     pub(super) fn push(&self, msg: OutgoingMeshMessage) {
         self.queue.lock().unwrap().push_back(msg);
+        self.depth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Put a message back at the head after a failed send.
+    pub(super) fn push_front(&self, msg: OutgoingMeshMessage) {
+        self.queue.lock().unwrap().push_front(msg);
         self.depth.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -121,14 +128,13 @@ impl Bot {
     }
 
     /// Pop and send the next message from the outgoing queue.
-    pub(super) async fn send_next_queued_message(
-        &self,
-        api: &mut meshtastic::api::ConnectedStreamApi,
-        router: &mut BotPacketRouter,
-    ) {
+    ///
+    /// A failed send puts the message back at the head of the queue and returns how long to wait
+    /// before the next attempt. Database rows are written only after the send succeeds.
+    pub(super) async fn send_next_queued_message(&self, writer: &mut Writer) -> Duration {
         let msg = match self.outgoing.pop() {
             Some(m) => m,
-            None => return,
+            None => return Duration::ZERO,
         };
 
         match msg.kind {
@@ -142,6 +148,18 @@ impl Bot {
                     );
                 } else {
                     log::info!("Sending queued: {:?} -> {:?}", msg.text, msg.destination);
+                }
+
+                let to_radio = protobufs::ToRadio {
+                    payload_variant: Some(protobufs::to_radio::PayloadVariant::Packet(
+                        text_packet(&msg),
+                    )),
+                };
+                if let Err(e) = writer.send(to_radio).await {
+                    log::warn!("Queued message not sent, will retry: {}", e.reason);
+                    let retry_after = e.retry_after;
+                    self.outgoing.push_front(msg);
+                    return retry_after;
                 }
 
                 // Log outgoing message (no RF metadata for outgoing)
@@ -158,37 +176,6 @@ impl Bot {
                     None,
                     "text",
                 );
-
-                let result = if msg.reply_id.is_some() {
-                    let byte_data = msg.text.into_bytes().into();
-                    api.send_mesh_packet(
-                        router,
-                        byte_data,
-                        protobufs::PortNum::TextMessageApp,
-                        msg.destination,
-                        msg.channel,
-                        true,  // want_ack
-                        false, // want_response
-                        true,  // echo_response
-                        msg.reply_id,
-                        None, // emoji
-                    )
-                    .await
-                } else {
-                    api.send_text(router, msg.text, msg.destination, true, msg.channel)
-                        .await
-                };
-                if let Err(e) = result {
-                    if let Some(reply_to_msg_id) = msg.reply_id {
-                        log::error!(
-                            "Failed to send queued reply [reply_to_msg_id={}]: {}",
-                            reply_to_msg_id,
-                            e
-                        );
-                    } else {
-                        log::error!("Failed to send queued message: {}", e);
-                    }
-                }
             }
             OutgoingKind::Traceroute { target_node } => {
                 log::info!("Sending queued traceroute probe to !{:08x}", target_node);
@@ -196,6 +183,21 @@ impl Bot {
                 // Pre-generate the request ID so we can store it and correlate
                 // the incoming RouteReply back to this probe session.
                 let request_id: u32 = generate_rand_id();
+                let to_radio = protobufs::ToRadio {
+                    payload_variant: Some(protobufs::to_radio::PayloadVariant::Packet(
+                        traceroute_packet(&msg, target_node, request_id),
+                    )),
+                };
+                if let Err(e) = writer.send(to_radio).await {
+                    log::warn!(
+                        "Traceroute probe to !{:08x} not sent, will retry: {}",
+                        target_node,
+                        e.reason
+                    );
+                    let retry_after = e.retry_after;
+                    self.outgoing.push_front(msg);
+                    return retry_after;
+                }
 
                 let packet_row_id = self
                     .db
@@ -214,65 +216,88 @@ impl Bot {
                         "traceroute",
                     )
                     .unwrap_or(-1);
-
-                let routing = protobufs::Routing {
-                    variant: Some(protobufs::routing::Variant::RouteRequest(
-                        protobufs::RouteDiscovery {
-                            route: vec![],
-                            snr_towards: vec![],
-                            route_back: vec![],
-                            snr_back: vec![],
-                        },
-                    )),
-                };
-                let payload = routing.encode_to_vec();
-                let mesh_packet = protobufs::MeshPacket {
-                    payload_variant: Some(protobufs::mesh_packet::PayloadVariant::Decoded(
-                        protobufs::Data {
-                            portnum: protobufs::PortNum::TracerouteApp as i32,
-                            payload,
-                            want_response: true,
-                            ..Default::default()
-                        },
-                    )),
-                    from: msg.from_node,
-                    to: target_node,
-                    id: request_id,
-                    want_ack: true,
-                    channel: msg.mesh_channel,
-                    ..Default::default()
-                };
-                let payload_variant =
-                    Some(protobufs::to_radio::PayloadVariant::Packet(mesh_packet));
-                let result = api.send_to_radio_packet(payload_variant).await;
-
-                if let Err(e) = result {
-                    log::error!(
-                        "Failed to send queued traceroute to !{:08x}: {}",
-                        target_node,
-                        e
-                    );
-                } else {
-                    let trace_key = format!(
-                        "req:{:08x}:{:08x}:{}",
-                        msg.from_node, target_node, request_id
-                    );
-                    let _ = self.db.log_traceroute_observation(
-                        packet_row_id,
-                        &trace_key,
-                        msg.from_node,
-                        Some(target_node),
-                        false,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &[],
-                        &[],
-                    );
-                }
+                let trace_key = format!(
+                    "req:{:08x}:{:08x}:{}",
+                    msg.from_node, target_node, request_id
+                );
+                let _ = self.db.log_traceroute_observation(
+                    packet_row_id,
+                    &trace_key,
+                    msg.from_node,
+                    Some(target_node),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                );
             }
         }
+        Duration::ZERO
+    }
+}
+
+/// The packet the `meshtastic` crate's `send_text` / `send_mesh_packet` built: a text message
+/// with `want_ack`, a random id, the receive time, and `reply_id` when this is a reply.
+pub(super) fn text_packet(msg: &OutgoingMeshMessage) -> protobufs::MeshPacket {
+    let to = match msg.destination {
+        PacketDestination::Local => msg.from_node,
+        PacketDestination::Broadcast => u32::MAX,
+        PacketDestination::Node(id) => id.id(),
+    };
+    protobufs::MeshPacket {
+        payload_variant: Some(protobufs::mesh_packet::PayloadVariant::Decoded(
+            protobufs::Data {
+                portnum: protobufs::PortNum::TextMessageApp as i32,
+                payload: msg.text.clone().into_bytes(),
+                want_response: false,
+                reply_id: msg.reply_id.unwrap_or(0),
+                emoji: 0,
+                ..Default::default()
+            },
+        )),
+        from: msg.from_node,
+        to,
+        id: generate_rand_id(),
+        want_ack: true,
+        channel: msg.channel.channel(),
+        rx_time: current_epoch_secs_u32(),
+        ..Default::default()
+    }
+}
+
+fn traceroute_packet(
+    msg: &OutgoingMeshMessage,
+    target_node: u32,
+    request_id: u32,
+) -> protobufs::MeshPacket {
+    let routing = protobufs::Routing {
+        variant: Some(protobufs::routing::Variant::RouteRequest(
+            protobufs::RouteDiscovery {
+                route: vec![],
+                snr_towards: vec![],
+                route_back: vec![],
+                snr_back: vec![],
+            },
+        )),
+    };
+    protobufs::MeshPacket {
+        payload_variant: Some(protobufs::mesh_packet::PayloadVariant::Decoded(
+            protobufs::Data {
+                portnum: protobufs::PortNum::TracerouteApp as i32,
+                payload: routing.encode_to_vec(),
+                want_response: true,
+                ..Default::default()
+            },
+        )),
+        from: msg.from_node,
+        to: target_node,
+        id: request_id,
+        want_ack: true,
+        channel: msg.mesh_channel,
+        ..Default::default()
     }
 }
 

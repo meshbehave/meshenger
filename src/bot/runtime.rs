@@ -1,48 +1,23 @@
-use meshtastic::api::StreamApi;
-use meshtastic::packet::{PacketDestination, PacketRouter};
+use meshtastic::packet::PacketDestination;
 use meshtastic::protobufs::{self, from_radio};
 use meshtastic::types::{MeshChannel, NodeId};
-use meshtastic::utils;
-use meshtastic::utils::stream::build_tcp_stream;
-use rand::Rng;
+use meshtastic::utils::generate_rand_id;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use tokio::sync::mpsc::UnboundedReceiver;
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 use super::backoff::Backoff;
+use super::writer::Writer;
 use super::*;
+use crate::link::{self, Handshake, Link};
 
-#[derive(Debug)]
-pub(super) struct RouterError(String);
-
-impl std::fmt::Display for RouterError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for RouterError {}
-
-pub(super) struct BotPacketRouter {
-    node_id: u32,
-}
-
-impl PacketRouter<(), RouterError> for BotPacketRouter {
-    fn handle_packet_from_radio(
-        &mut self,
-        _packet: protobufs::FromRadio,
-    ) -> Result<(), RouterError> {
-        Ok(())
-    }
-
-    fn handle_mesh_packet(&mut self, _packet: protobufs::MeshPacket) -> Result<(), RouterError> {
-        Ok(())
-    }
-
-    fn source_node_id(&self) -> NodeId {
-        NodeId::from(self.node_id)
-    }
-}
+/// How often a link pings the node. Well under the proxy's 15 minute idle kick.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+/// How long to wait for `my_info` after the handshake.
+const MY_INFO_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy)]
 struct ProbeSelection {
@@ -104,69 +79,79 @@ where
 
 impl Bot {
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let address = &self.config.connection.address;
         let mut backoff = Backoff::new(self.config.connection.reconnect_cap());
-        let mut rng = rand::thread_rng();
+        let mut rng = StdRng::from_entropy();
 
         loop {
-            let started = std::time::Instant::now();
-            match self.connect_and_run().await {
-                Ok(()) => {
-                    log::warn!("Connection closed cleanly");
+            match self.connect_read(address).await {
+                Ok((link, my_node_id)) => {
+                    let opened_at = link.opened_at;
+                    let Link {
+                        to_radio,
+                        mut from_radio,
+                        ..
+                    } = link;
+                    let mut writer = Writer::Shared(to_radio);
+                    match self
+                        .event_loop(my_node_id, &mut from_radio, &mut writer)
+                        .await
+                    {
+                        Ok(()) => log::warn!("Connection closed cleanly"),
+                        Err(e) => log::error!("Connection error: {}", e),
+                    }
+                    backoff.on_connected_for(opened_at.elapsed());
                 }
-                Err(e) => {
-                    log::error!("Connection error: {}", e);
-                }
+                Err(e) => log::error!("Connection error: {}", e),
             }
 
-            backoff.on_connected_for(started.elapsed());
             let delay = backoff.next_delay(&mut rng);
             log::info!("Reconnecting in {:.1} seconds...", delay.as_secs_f64());
             tokio::time::sleep(delay).await;
         }
     }
 
-    async fn connect_and_run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let address = &self.config.connection.address;
+    /// Opens a link with a config handshake and waits for the node's `my_info`.
+    async fn connect_read(
+        &self,
+        address: &str,
+    ) -> Result<(Link, u32), Box<dyn std::error::Error + Send + Sync>> {
         log::info!("Connecting to meshtastic node at {}...", address);
-
-        let tcp_stream = build_tcp_stream(address.to_string()).await?;
-        let (mut packet_rx, stream_api) = StreamApi::new().connect(tcp_stream).await;
-
-        let config_id = utils::generate_rand_id();
-        let configured_api = stream_api.configure(config_id).await?;
-
+        let config_id: u32 = generate_rand_id();
+        let mut link =
+            link::open(address, Handshake::WantConfig(config_id), HEARTBEAT_EVERY).await?;
         log::info!("Connected and configured (config_id={})", config_id);
 
-        let my_node_id = self.wait_for_my_node_id(&mut packet_rx).await?;
+        let my_node_id = self.wait_for_my_node_id(&mut link.from_radio).await?;
         self.local_node_id.store(my_node_id, Ordering::Relaxed);
         log::info!("Bot node ID: !{:08x}", my_node_id);
-
-        let mut router = BotPacketRouter {
-            node_id: my_node_id,
-        };
-
-        self.event_loop(my_node_id, &mut packet_rx, configured_api, &mut router)
-            .await
+        Ok((link, my_node_id))
     }
 
     async fn wait_for_my_node_id(
         &self,
-        packet_rx: &mut UnboundedReceiver<protobufs::FromRadio>,
+        packet_rx: &mut mpsc::Receiver<protobufs::FromRadio>,
     ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
-        while let Some(packet) = packet_rx.recv().await {
-            if let Some(from_radio::PayloadVariant::MyInfo(my_info)) = packet.payload_variant {
-                return Ok(my_info.my_node_num);
+        let wait = async {
+            while let Some(packet) = packet_rx.recv().await {
+                if let Some(from_radio::PayloadVariant::MyInfo(my_info)) = packet.payload_variant {
+                    return Some(my_info.my_node_num);
+                }
             }
+            None
+        };
+        match tokio::time::timeout(MY_INFO_TIMEOUT, wait).await {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => Err("Channel closed before receiving MyNodeInfo".into()),
+            Err(_) => Err("Timed out waiting for MyNodeInfo".into()),
         }
-        Err("Channel closed before receiving MyNodeInfo".into())
     }
 
     async fn event_loop(
         &self,
         my_node_id: u32,
-        packet_rx: &mut UnboundedReceiver<protobufs::FromRadio>,
-        mut api: meshtastic::api::ConnectedStreamApi,
-        router: &mut BotPacketRouter,
+        packet_rx: &mut mpsc::Receiver<protobufs::FromRadio>,
+        writer: &mut Writer,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log::info!("Entering event loop...");
         self.startup_state.mark_connected_and_reset();
@@ -246,9 +231,9 @@ impl Bot {
 
                 // Drain outgoing message queue
                 _ = &mut send_timer, if queue_has_messages => {
-                    self.send_next_queued_message(&mut api, router).await;
+                    let wait = self.send_next_queued_message(writer).await;
                     self.notify_dashboard();
-                    send_timer.as_mut().reset(tokio::time::Instant::now() + send_delay);
+                    send_timer.as_mut().reset(tokio::time::Instant::now() + send_delay.max(wait));
                 }
 
                 // Periodic traceroute probe

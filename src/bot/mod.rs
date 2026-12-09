@@ -17,7 +17,10 @@ mod rate_limit;
 mod runtime;
 mod startup_state;
 mod traceroute_state;
+mod writer;
 
+#[cfg(test)]
+mod net_tests;
 #[cfg(test)]
 mod tests;
 

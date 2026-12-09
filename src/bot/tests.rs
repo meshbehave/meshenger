@@ -10,7 +10,7 @@ use meshtastic::types::MeshChannel;
 use std::collections::HashMap;
 use std::path::Path;
 
-fn test_config() -> Config {
+pub(super) fn test_config() -> Config {
     Config {
         connection: ConnectionConfig {
             address: "127.0.0.1:4403".to_string(),
