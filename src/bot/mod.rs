@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::module::ModuleRegistry;
 
+mod backoff;
 mod bridge_state;
 mod command_handler;
 mod dashboard_notifier;
@@ -16,7 +17,10 @@ mod rate_limit;
 mod runtime;
 mod startup_state;
 mod traceroute_state;
+mod writer;
 
+#[cfg(test)]
+mod net_tests;
 #[cfg(test)]
 mod tests;
 

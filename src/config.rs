@@ -135,13 +135,62 @@ pub struct DiscordConfig {
 
 #[derive(Debug, Deserialize)]
 pub struct ConnectionConfig {
+    /// Node address. In the split topology this is the write address (the proxy's read-write port).
     pub address: String,
-    #[serde(default = "default_reconnect_delay")]
-    pub reconnect_delay_secs: u64,
+    /// When set, reading happens on this address over a long-lived link and `address` is
+    /// opened only to send. Meant for phoneapi-proxy's read-only port.
+    #[serde(default)]
+    pub read_address: Option<String>,
+    /// Split topology: close the write link this long after the last send, once the queue is empty.
+    #[serde(default = "default_write_linger")]
+    pub write_linger_secs: u64,
+    /// Deprecated. Old configs set this; when present it replaces `reconnect_max_delay_secs`.
+    #[serde(default)]
+    pub reconnect_delay_secs: Option<u64>,
+    /// Upper bound of the exponential reconnect delay (1 s, 2 s, 4 s, ...).
+    #[serde(default = "default_reconnect_max_delay")]
+    pub reconnect_max_delay_secs: u64,
 }
 
-fn default_reconnect_delay() -> u64 {
-    5
+fn default_reconnect_max_delay() -> u64 {
+    60
+}
+
+fn default_write_linger() -> u64 {
+    3
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Topology {
+    /// One link reads and writes.
+    Single { addr: String },
+    /// A long-lived read link, and a write link that opens only when there is something to send.
+    Split {
+        read_addr: String,
+        write_addr: String,
+    },
+}
+
+impl ConnectionConfig {
+    pub fn topology(&self) -> Topology {
+        match &self.read_address {
+            Some(read_addr) => Topology::Split {
+                read_addr: read_addr.clone(),
+                write_addr: self.address.clone(),
+            },
+            None => Topology::Single {
+                addr: self.address.clone(),
+            },
+        }
+    }
+
+    /// Cap for the reconnect delay, honoring the deprecated `reconnect_delay_secs`.
+    pub fn reconnect_cap(&self) -> std::time::Duration {
+        let secs = self
+            .reconnect_delay_secs
+            .unwrap_or(self.reconnect_max_delay_secs);
+        std::time::Duration::from_secs(secs.max(1))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,10 +270,64 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let content = std::fs::read_to_string(path)?;
         let config: Config = toml::from_str(&content)?;
+        if config.connection.reconnect_delay_secs.is_some() {
+            log::warn!(
+                "[connection] reconnect_delay_secs is deprecated; it now caps the exponential backoff. Use reconnect_max_delay_secs"
+            );
+        }
         Ok(config)
     }
 
     pub fn is_module_enabled(&self, name: &str) -> bool {
         self.modules.get(name).map(|m| m.enabled).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(toml_text: &str) -> ConnectionConfig {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn reconnect_cap_defaults_to_60s() {
+        let c = conn("address = \"h:4403\"");
+        assert_eq!(c.reconnect_cap(), std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn deprecated_reconnect_delay_becomes_the_cap() {
+        let c = conn("address = \"h:4403\"\nreconnect_delay_secs = 5");
+        assert_eq!(c.reconnect_cap(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn read_address_selects_the_split_topology() {
+        let single = conn("address = \"h:4403\"");
+        assert_eq!(
+            single.topology(),
+            Topology::Single {
+                addr: "h:4403".into()
+            }
+        );
+        assert_eq!(single.write_linger_secs, 3);
+
+        let split = conn("address = \"h:4403\"\nread_address = \"h:4404\"\nwrite_linger_secs = 7");
+        assert_eq!(
+            split.topology(),
+            Topology::Split {
+                read_addr: "h:4404".into(),
+                write_addr: "h:4403".into()
+            }
+        );
+        assert_eq!(split.write_linger_secs, 7);
+    }
+
+    #[test]
+    fn explicit_max_delay_is_used() {
+        let c = conn("address = \"h:4403\"\nreconnect_max_delay_secs = 20");
+        assert_eq!(c.reconnect_cap(), std::time::Duration::from_secs(20));
     }
 }

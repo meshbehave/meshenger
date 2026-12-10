@@ -4,6 +4,7 @@ mod bridges;
 mod config;
 mod dashboard;
 mod db;
+mod link;
 mod message;
 mod module;
 mod modules;

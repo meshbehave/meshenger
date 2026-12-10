@@ -93,6 +93,7 @@ impl Bot {
         (rssi, snr, hop_count, hop_start)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn log_incoming_packet(
         &self,
         mesh_packet: &protobufs::MeshPacket,

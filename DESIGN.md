@@ -144,8 +144,7 @@ Meshtastic has a ~230 byte message limit. A `send_responses()` helper in `bot.rs
 
 ```
 loop (reconnection) {
-    connect to meshtastic node (TCP)
-    configure API with random ID
+    open a Link to the node (TCP, want_config with a random ID)
     wait for MyInfo packet to learn own node ID
 
     loop (event) {
@@ -193,9 +192,27 @@ loop (reconnection) {
         }
     }
 
-    on disconnect: wait reconnect_delay_secs, then retry
+    on disconnect: wait min(1s * 2^(attempt-1), reconnect_max_delay_secs) +/-20%, then retry
+    (attempt resets after a connection stayed up 30 s)
 }
 ```
+
+### Transport (`src/link.rs`) and topologies
+
+`Link` is one TCP connection with one task that owns the socket. It frames and deframes
+(`0x94 0xc3 len_hi len_lo` + protobuf, length at most 512, resync on junk), sends a heartbeat
+every 30 s with a nonce counting up from 2 (never 1, which makes the firmware broadcast NodeInfo
+on RF), and ends when the `Link` is dropped. The `meshtastic` crate is used for protobuf types
+only: its `StreamApi` leaks one heartbeat task per connection.
+
+- **Single** (`read_address` unset): one link reads and writes. The default, for a bare node.
+- **Split** (`read_address` set): a read link on `read_address` is held for the life of the
+  process and is the only source of ingestion. A write link on `address` opens when a message is
+  queued, carries it, and closes `write_linger_secs` after the queue empties. With
+  phoneapi-proxy this leaves the single read-write seat on 4403 free between sends, so an app
+  or CLI can hold it without stopping ingestion. A failed open leaves the message at the head of
+  the queue and retries with its own backoff; the read link is not affected, and the read link
+  going down does not stop sends.
 
 ### Rate Limiting
 
@@ -451,8 +468,10 @@ mesh_channel = 0
 
 ```toml
 [connection]
-address = "192.168.2.17:4403"    # TCP address of meshtastic node
-# reconnect_delay_secs = 5      # Seconds to wait before reconnecting
+address = "192.168.2.17:4403"    # TCP address of meshtastic node (write address in split mode)
+# read_address = "meshtastic.local:4404"  # Set to use the split topology (read link + on-demand write link)
+# write_linger_secs = 3         # Split: close the write link this long after the queue empties
+# reconnect_max_delay_secs = 60 # Reconnect backoff cap (1 s, 2 s, 4 s, ... with +/-20% jitter)
 
 [bot]
 name = "Meshenger"
@@ -520,7 +539,7 @@ chrono = "0.4"
 
 Nothing configurable is hardcoded. All of the following come from `config.toml`:
 
-- Connection address (TCP host:port) and reconnect delay
+- Connection addresses (TCP host:port), reconnect delay cap, write linger
 - Bot name, database path, command prefix
 - Rate limiting parameters
 - Welcome messages (new + returning), absence threshold, whitelist
