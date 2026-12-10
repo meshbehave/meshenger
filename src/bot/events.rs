@@ -15,7 +15,8 @@ impl Bot {
             events.len()
         );
 
-        for event in &events {
+        for deferred in &events {
+            let event = &deferred.event;
             if let MeshEvent::NodeDiscovered {
                 node_id,
                 long_name,
@@ -26,10 +27,13 @@ impl Bot {
                 self.dispatch_event_to_modules(event, my_node_id).await;
 
                 // Upsert after module dispatch (was deferred along with the event)
-                if let Err(e) = self
-                    .db
-                    .upsert_node(*node_id, short_name, long_name, *via_mqtt)
-                {
+                if let Err(e) = self.db.record_node_heard(
+                    *node_id,
+                    short_name,
+                    long_name,
+                    *via_mqtt,
+                    deferred.heard_at,
+                ) {
                     log::error!("Failed to upsert deferred node: {}", e);
                 }
             }

@@ -526,6 +526,18 @@ mod replay_guard {
     }
 
     #[tokio::test]
+    async fn grace_period_dump_node_keeps_last_heard_after_deferred_dispatch() {
+        let bot = test_bot();
+        bot.startup_state.mark_connected_and_reset();
+        bot.handle_node_info(1, &node_info(HEARD)).await;
+        assert!(bot.db.get_all_nodes().unwrap().is_empty());
+
+        bot.dispatch_deferred_events(1).await;
+        assert_eq!(last_seen(&bot), HEARD as i64);
+        assert_eq!(packet_rows(&bot), 0);
+    }
+
+    #[tokio::test]
     async fn node_info_without_plausible_last_heard_keeps_last_seen() {
         let bot = test_bot();
         bot.db.upsert_node(NODE, "ALC", "Alice", false).unwrap();

@@ -486,12 +486,15 @@ impl Bot {
                     "Deferring event dispatch for !{:08x} (startup grace period)",
                     node_id
                 );
-                self.startup_state.defer_event(MeshEvent::NodeDiscovered {
-                    node_id,
-                    long_name: long_name.clone(),
-                    short_name: short_name.clone(),
-                    via_mqtt,
-                });
+                self.startup_state.defer_event(
+                    MeshEvent::NodeDiscovered {
+                        node_id,
+                        long_name: long_name.clone(),
+                        short_name: short_name.clone(),
+                        via_mqtt,
+                    },
+                    Self::heard_at(node_info),
+                );
                 // Skip upsert/position during grace period so nodes stay "new"
                 // until deferred events are dispatched
                 return;
