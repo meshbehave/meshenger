@@ -3,9 +3,16 @@ use std::time::{Duration, Instant};
 
 use crate::message::MeshEvent;
 
+/// A NodeDiscovered event held back during the startup grace period, with the
+/// node's own last-heard time so the deferred upsert does not stamp it with now.
+pub(super) struct DeferredNode {
+    pub(super) event: MeshEvent,
+    pub(super) heard_at: Option<i64>,
+}
+
 pub(super) struct StartupState {
     connected_at: Mutex<Option<Instant>>,
-    deferred_events: Mutex<Vec<MeshEvent>>,
+    deferred_events: Mutex<Vec<DeferredNode>>,
 }
 
 impl StartupState {
@@ -29,11 +36,14 @@ impl StartupState {
             .unwrap_or(false)
     }
 
-    pub(super) fn defer_event(&self, event: MeshEvent) {
-        self.deferred_events.lock().unwrap().push(event);
+    pub(super) fn defer_event(&self, event: MeshEvent, heard_at: Option<i64>) {
+        self.deferred_events
+            .lock()
+            .unwrap()
+            .push(DeferredNode { event, heard_at });
     }
 
-    pub(super) fn take_deferred(&self) -> Vec<MeshEvent> {
+    pub(super) fn take_deferred(&self) -> Vec<DeferredNode> {
         let mut deferred = self.deferred_events.lock().unwrap();
         std::mem::take(&mut *deferred)
     }

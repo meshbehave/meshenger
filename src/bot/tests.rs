@@ -342,3 +342,218 @@ async fn test_dispatch_command_ignores_non_prefixed_text() {
     let queue = bot.outgoing.snapshot();
     assert!(queue.is_empty());
 }
+
+mod replay_guard {
+    use super::*;
+    use crate::bot::replay::{is_firmware_replay, make_replay_packet_id};
+    use meshtastic::protobufs::{self, mesh_packet, MeshPacket, NodeInfo, PortNum};
+
+    const NODE: u32 = 0x1234_5678;
+    const HEARD: u32 = 1_700_000_000;
+    const NODE_STATUS_PORT: i32 = 36;
+
+    fn packet(portnum: i32, payload: &[u8]) -> MeshPacket {
+        MeshPacket {
+            from: NODE,
+            to: u32::MAX,
+            payload_variant: Some(mesh_packet::PayloadVariant::Decoded(protobufs::Data {
+                portnum,
+                payload: payload.to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn replay(portnum: i32, kind: u32) -> MeshPacket {
+        let mut p = packet(portnum, &[]);
+        p.rx_time = HEARD;
+        p.id = make_replay_packet_id(NODE, HEARD, kind);
+        p.priority = mesh_packet::Priority::Background as i32;
+        p.transport_mechanism = mesh_packet::TransportMechanism::TransportLora as i32;
+        p
+    }
+
+    fn packet_rows(bot: &Bot) -> u64 {
+        bot.db.message_count("in").unwrap()
+    }
+
+    #[test]
+    fn packet_id_matches_firmware_formula() {
+        // h = from; h = h*K + last_heard; h = h*K + kind (u32 wrapping)
+        assert_eq!(make_replay_packet_id(0, 0, 0), 1);
+        assert_eq!(make_replay_packet_id(0, 0, 3), 3);
+        assert_eq!(
+            make_replay_packet_id(1, 0, 0),
+            2_654_435_761u32.wrapping_mul(2_654_435_761)
+        );
+        assert_eq!(
+            make_replay_packet_id(0x1234_5678, 1_700_000_000, 3),
+            1_434_387_579
+        );
+        assert_eq!(make_replay_packet_id(u32::MAX, u32::MAX, 36), 1_642_183_186);
+    }
+
+    #[test]
+    fn packet_id_zero_hash_maps_to_one() {
+        // from=0, last_heard=0, kind=0 hashes to 0 and must become 1
+        assert_eq!(make_replay_packet_id(0, 0, 0), 1);
+    }
+
+    #[test]
+    fn recognises_each_replay_kind() {
+        assert!(is_firmware_replay(&replay(PortNum::PositionApp as i32, 3)));
+        assert!(is_firmware_replay(&replay(PortNum::TelemetryApp as i32, 2)));
+        assert!(is_firmware_replay(&replay(PortNum::TelemetryApp as i32, 3)));
+        assert!(is_firmware_replay(&replay(NODE_STATUS_PORT, 36)));
+    }
+
+    #[test]
+    fn live_packet_with_non_matching_id_is_not_replay() {
+        let mut p = replay(PortNum::PositionApp as i32, 3);
+        p.id = p.id.wrapping_add(1);
+        p.rx_rssi = -80;
+        assert!(!is_firmware_replay(&p));
+    }
+
+    #[test]
+    fn fallback_shape_without_rx_time_is_replay() {
+        let mut p = replay(PortNum::PositionApp as i32, 3);
+        p.rx_time = 0;
+        p.id = 7;
+        assert!(is_firmware_replay(&p));
+        p.rx_rssi = -90;
+        assert!(!is_firmware_replay(&p));
+    }
+
+    #[tokio::test]
+    async fn replayed_packets_leave_no_rows_and_no_dashboard_event() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let bot = test_bot().with_sse_sender(tx);
+        for p in [
+            replay(PortNum::PositionApp as i32, 3),
+            replay(PortNum::TelemetryApp as i32, 2),
+            replay(NODE_STATUS_PORT, 36),
+        ] {
+            bot.process_radio_packet(
+                1,
+                protobufs::FromRadio {
+                    payload_variant: Some(protobufs::from_radio::PayloadVariant::Packet(p)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+        assert_eq!(packet_rows(&bot), 0);
+        assert!(bot.db.is_node_new(NODE).unwrap());
+        assert!(bot.outgoing.snapshot().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn fallback_shape_replay_is_dropped() {
+        let bot = test_bot();
+        let mut p = replay(PortNum::TelemetryApp as i32, 2);
+        p.rx_time = 0;
+        p.id = 5;
+        assert!(!bot.handle_mesh_packet(1, &p).await);
+        assert_eq!(packet_rows(&bot), 0);
+    }
+
+    #[tokio::test]
+    async fn live_packet_with_same_portnum_is_stored() {
+        let bot = test_bot();
+        let mut p = replay(PortNum::PositionApp as i32, 3);
+        p.id = 4242;
+        p.rx_rssi = -70;
+        assert!(bot.handle_mesh_packet(1, &p).await);
+        assert_eq!(packet_rows(&bot), 1);
+    }
+
+    #[tokio::test]
+    async fn live_text_packet_is_unaffected() {
+        let bot = test_bot();
+        let mut p = packet(PortNum::TextMessageApp as i32, b"hi");
+        p.id = 9;
+        assert!(bot.handle_mesh_packet(1, &p).await);
+        assert_eq!(packet_rows(&bot), 1);
+    }
+
+    fn node_info(last_heard: u32) -> NodeInfo {
+        NodeInfo {
+            num: NODE,
+            last_heard,
+            user: Some(protobufs::User {
+                long_name: "Alice".into(),
+                short_name: "ALC".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn last_seen(bot: &Bot) -> i64 {
+        bot.db
+            .get_all_nodes()
+            .unwrap()
+            .iter()
+            .find(|n| n.node_id == NODE)
+            .unwrap()
+            .last_seen
+    }
+
+    #[tokio::test]
+    async fn node_info_upserts_with_last_heard_and_writes_no_row() {
+        let mut config = test_config();
+        config.bot.startup_grace_secs = 0;
+        let bot = Bot::new(
+            Arc::new(config),
+            Arc::new(Db::open(Path::new(":memory:")).unwrap()),
+            ModuleRegistry::new(),
+        );
+        bot.handle_node_info(1, &node_info(HEARD)).await;
+        assert_eq!(packet_rows(&bot), 0);
+        assert_eq!(last_seen(&bot), HEARD as i64);
+
+        bot.handle_node_info(1, &node_info(HEARD - 1000)).await;
+        assert_eq!(last_seen(&bot), HEARD as i64);
+
+        bot.handle_node_info(1, &node_info(0)).await;
+        assert_eq!(last_seen(&bot), HEARD as i64);
+
+        bot.handle_node_info(1, &node_info(HEARD + 500)).await;
+        assert_eq!(last_seen(&bot), HEARD as i64 + 500);
+    }
+
+    #[tokio::test]
+    async fn grace_period_dump_node_keeps_last_heard_after_deferred_dispatch() {
+        let bot = test_bot();
+        bot.startup_state.mark_connected_and_reset();
+        bot.handle_node_info(1, &node_info(HEARD)).await;
+        assert!(bot.db.get_all_nodes().unwrap().is_empty());
+
+        bot.dispatch_deferred_events(1).await;
+        assert_eq!(last_seen(&bot), HEARD as i64);
+        assert_eq!(packet_rows(&bot), 0);
+    }
+
+    #[tokio::test]
+    async fn node_info_without_plausible_last_heard_keeps_last_seen() {
+        let bot = test_bot();
+        bot.db.upsert_node(NODE, "ALC", "Alice", false).unwrap();
+        let before = last_seen(&bot);
+        bot.db
+            .record_node_heard(NODE, "ALC", "Alice", false, None)
+            .unwrap();
+        assert_eq!(last_seen(&bot), before);
+    }
+
+    #[test]
+    fn new_node_without_timestamp_is_stamped_now() {
+        let bot = test_bot();
+        bot.db
+            .record_node_heard(NODE, "ALC", "Alice", false, None)
+            .unwrap();
+        assert!(last_seen(&bot) > i64::from(HEARD));
+    }
+}
