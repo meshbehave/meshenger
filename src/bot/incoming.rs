@@ -35,8 +35,8 @@ impl Bot {
 
         match variant {
             from_radio::PayloadVariant::Packet(mesh_packet) => {
-                self.handle_mesh_packet(my_node_id, &mesh_packet).await;
-                self.notify_dashboard();
+                let stored = self.handle_mesh_packet(my_node_id, &mesh_packet).await;
+                self.notify_dashboard_if(stored);
             }
             from_radio::PayloadVariant::NodeInfo(node_info) => {
                 self.handle_node_info(my_node_id, &node_info).await;
@@ -126,10 +126,19 @@ impl Bot {
         &self,
         my_node_id: u32,
         mesh_packet: &protobufs::MeshPacket,
-    ) {
+    ) -> bool {
+        if replay::is_firmware_replay(mesh_packet) {
+            log::debug!(
+                "Dropping firmware replay from !{:08x} [msg_id={}]",
+                mesh_packet.from,
+                mesh_packet.id
+            );
+            return false;
+        }
+
         let data = match &mesh_packet.payload_variant {
             Some(mesh_packet::PayloadVariant::Decoded(data)) => data,
-            _ => return,
+            _ => return false,
         };
 
         let (rssi, snr, hop_count, hop_start) = Self::rf_metadata(mesh_packet);
@@ -355,6 +364,7 @@ impl Bot {
                 );
             }
         }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -445,6 +455,10 @@ impl Bot {
             .await;
     }
 
+    fn heard_at(node_info: &protobufs::NodeInfo) -> Option<i64> {
+        (node_info.last_heard >= replay::MIN_PLAUSIBLE_EPOCH).then_some(node_info.last_heard as i64)
+    }
+
     pub(super) async fn handle_node_info(&self, my_node_id: u32, node_info: &protobufs::NodeInfo) {
         let node_id = node_info.num;
         let (long_name, short_name) = match &node_info.user {
@@ -455,11 +469,6 @@ impl Bot {
         let via_mqtt = node_info.via_mqtt;
 
         log::debug!("NodeInfo: !{:08x} {} ({})", node_id, long_name, short_name);
-
-        // Log nodeinfo packet (no RF metadata on NodeInfo)
-        let _ = self.db.log_packet_with_mesh_id(
-            node_id, None, 0, "", "in", via_mqtt, None, None, None, None, None, "nodeinfo",
-        );
 
         // Skip dispatching events for our own node
         if node_id == my_node_id {
@@ -501,10 +510,13 @@ impl Bot {
 
         // Always upsert the node (welcome module may have already done this,
         // but upsert is idempotent and updates last_seen)
-        if let Err(e) = self
-            .db
-            .upsert_node(node_id, &short_name, &long_name, via_mqtt)
-        {
+        if let Err(e) = self.db.record_node_heard(
+            node_id,
+            &short_name,
+            &long_name,
+            via_mqtt,
+            Self::heard_at(node_info),
+        ) {
             log::error!("Failed to upsert node: {}", e);
         }
 

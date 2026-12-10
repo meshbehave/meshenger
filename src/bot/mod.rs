@@ -14,6 +14,7 @@ mod events;
 mod incoming;
 mod outgoing;
 mod rate_limit;
+mod replay;
 mod runtime;
 mod startup_state;
 mod traceroute_state;
@@ -99,6 +100,12 @@ impl Bot {
     /// Notify the dashboard that data has changed (non-blocking, best-effort).
     fn notify_dashboard(&self) {
         self.notifier.notify();
+    }
+
+    fn notify_dashboard_if(&self, changed: bool) {
+        if changed {
+            self.notify_dashboard();
+        }
     }
 
     fn queue_message(&self, msg: OutgoingMeshMessage) {

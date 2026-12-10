@@ -282,17 +282,45 @@ impl Db {
         long_name: &str,
         via_mqtt: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.record_node_heard(
+            node_id,
+            short_name,
+            long_name,
+            via_mqtt,
+            Some(Utc::now().timestamp()),
+        )
+    }
+
+    /// Upserts a node whose activity was last observed at `heard_at` (epoch seconds).
+    /// `last_seen` never moves backwards, and stays untouched when `heard_at` is `None`;
+    /// a brand-new node with no timestamp is stamped with the current time.
+    pub fn record_node_heard(
+        &self,
+        node_id: u32,
+        short_name: &str,
+        long_name: &str,
+        via_mqtt: bool,
+        heard_at: Option<i64>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
+        let heard_at = heard_at.map(|t| t.min(now));
         conn.execute(
             "INSERT INTO nodes (node_id, short_name, long_name, first_seen, last_seen, via_mqtt)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             VALUES (?1, ?2, ?3, COALESCE(?4, ?5), COALESCE(?4, ?5), ?6)
              ON CONFLICT(node_id) DO UPDATE SET
                 short_name = CASE WHEN ?2 != '' THEN ?2 ELSE short_name END,
                 long_name  = CASE WHEN ?3 != '' THEN ?3 ELSE long_name END,
-                last_seen  = ?4,
-                via_mqtt   = ?5",
-            params![node_id as i64, short_name, long_name, now, via_mqtt as i64],
+                last_seen  = CASE WHEN ?4 IS NULL THEN last_seen ELSE MAX(last_seen, ?4) END,
+                via_mqtt   = ?6",
+            params![
+                node_id as i64,
+                short_name,
+                long_name,
+                heard_at,
+                now,
+                via_mqtt as i64
+            ],
         )?;
         Ok(())
     }
