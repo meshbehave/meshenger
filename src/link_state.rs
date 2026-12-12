@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde::Serialize;
 
-/// `/healthz` turns unhealthy when nothing was read for this long. The link itself is closed
-/// after 120 s of silence, so this leaves one reconnect cycle of slack.
+/// `/healthz` turns unhealthy when nothing was read for this long. With the default 120 s read
+/// watchdog this leaves one reconnect cycle of slack; a longer watchdog raises it.
 pub const HEALTHY_RX_WITHIN_SECS: i64 = 180;
+
+/// Slack on top of the read watchdog before `/healthz` reports the link as stale.
+const WATCHDOG_SLACK_SECS: i64 = 60;
 
 #[derive(Default)]
 struct Inner {
@@ -23,9 +26,9 @@ struct Inner {
     last_send_error: Option<String>,
 }
 
-#[derive(Default)]
 pub struct LinkState {
     inner: Mutex<Inner>,
+    healthy_within_secs: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -38,18 +41,34 @@ pub struct LinkSnapshot {
     pub last_send_ok: Option<bool>,
     pub last_send_at: Option<i64>,
     pub last_send_error: Option<String>,
+    #[serde(skip)]
+    healthy_within_secs: i64,
 }
 
 impl LinkSnapshot {
     pub fn healthy(&self) -> bool {
         self.last_rx_age_secs
-            .is_some_and(|age| age <= HEALTHY_RX_WITHIN_SECS)
+            .is_some_and(|age| age <= self.healthy_within_secs)
     }
 }
 
 impl LinkState {
+    #[cfg(test)]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_read_idle(None)
+    }
+
+    /// `read_idle` is the read watchdog, if any. The health threshold never drops below
+    /// the default and always outlasts the watchdog, or `/healthz` would fail on a link the
+    /// bot still treats as alive.
+    pub fn with_read_idle(read_idle: Option<std::time::Duration>) -> Self {
+        let from_watchdog = read_idle
+            .map(|d| d.as_secs().min(i64::MAX as u64 / 2) as i64 + WATCHDOG_SLACK_SECS)
+            .unwrap_or(0);
+        Self {
+            inner: Mutex::default(),
+            healthy_within_secs: HEALTHY_RX_WITHIN_SECS.max(from_watchdog),
+        }
     }
 
     pub fn on_connected(&self, rx: Arc<AtomicI64>) {
@@ -102,6 +121,7 @@ impl LinkState {
             last_send_ok: s.last_send_ok,
             last_send_at: s.last_send_at,
             last_send_error: s.last_send_error.clone(),
+            healthy_within_secs: self.healthy_within_secs,
         }
     }
 }
@@ -157,5 +177,17 @@ mod tests {
 
         state.on_connected_at(Arc::new(AtomicI64::new(1100)), 1100);
         assert_eq!(state.snapshot_at(1100).reconnect_count, 1);
+    }
+
+    #[test]
+    fn health_threshold_outlasts_a_long_watchdog() {
+        let state = LinkState::with_read_idle(Some(std::time::Duration::from_secs(600)));
+        state.on_connected_at(Arc::new(AtomicI64::new(0)), 0);
+        assert!(state.snapshot_at(660).healthy());
+        assert!(!state.snapshot_at(661).healthy());
+
+        let state = LinkState::with_read_idle(None);
+        state.on_connected_at(Arc::new(AtomicI64::new(0)), 0);
+        assert!(!state.snapshot_at(HEALTHY_RX_WITHIN_SECS + 1).healthy());
     }
 }

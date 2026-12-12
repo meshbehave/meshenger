@@ -159,7 +159,7 @@ pub struct ConnectionConfig {
     #[serde(default = "default_reconnect_max_delay")]
     pub reconnect_max_delay_secs: u64,
     /// The read link is closed, and reconnected with backoff, after this long without any
-    /// bytes. The proxy answers each 30 s heartbeat, so silence means a dead link.
+    /// bytes. The proxy answers each 30 s heartbeat, so silence means a dead link. 0 disables it.
     #[serde(default = "default_read_idle_timeout")]
     pub read_idle_timeout_secs: u64,
 }
@@ -200,8 +200,10 @@ impl ConnectionConfig {
         }
     }
 
-    pub fn read_idle_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.read_idle_timeout_secs.max(1))
+    /// `None` when `read_idle_timeout_secs` is 0, which disables the watchdog.
+    pub fn read_idle_timeout(&self) -> Option<std::time::Duration> {
+        (self.read_idle_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.read_idle_timeout_secs))
     }
 
     /// Cap for the reconnect delay, honoring the deprecated `reconnect_delay_secs`.
@@ -309,6 +311,17 @@ mod tests {
 
     fn conn(toml_text: &str) -> ConnectionConfig {
         toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn zero_read_idle_timeout_disables_the_watchdog() {
+        let c = conn("address = \"h:4403\"\nread_idle_timeout_secs = 0");
+        assert_eq!(c.read_idle_timeout(), None);
+        let c = conn("address = \"h:4403\"");
+        assert_eq!(
+            c.read_idle_timeout(),
+            Some(std::time::Duration::from_secs(120))
+        );
     }
 
     #[test]

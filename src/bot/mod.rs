@@ -64,6 +64,9 @@ impl Bot {
             config.bot.rate_limit_commands,
             config.bot.rate_limit_window_secs,
         );
+        let link_state = Arc::new(LinkState::with_read_idle(
+            config.connection.read_idle_timeout(),
+        ));
         Self {
             config,
             db,
@@ -75,7 +78,7 @@ impl Bot {
             notifier: DashboardNotifier::new(),
             traceroute: TracerouteState::new(),
             live_discovery: LiveDiscovery::new(),
-            link_state: Arc::new(LinkState::new()),
+            link_state,
             local_node_id: Arc::new(AtomicU32::new(0)),
         }
     }

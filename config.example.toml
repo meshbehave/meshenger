@@ -7,7 +7,8 @@ address = "192.168.2.17:4403"
 #
 # The read link is closed, and reconnected with the backoff above, after this many seconds
 # without any bytes. phoneapi-proxy answers each 30 s heartbeat, so silence means a dead link.
-# GET /healthz on the dashboard returns 503 once nothing was received for 180 s.
+# 0 disables the watchdog. GET /healthz on the dashboard returns 503 once nothing was received
+# for 180 s, or for this timeout plus 60 s when that is longer.
 # read_idle_timeout_secs = 120
 #
 # Split topology, for a node behind phoneapi-proxy (read-only port 4404, one read-write seat on

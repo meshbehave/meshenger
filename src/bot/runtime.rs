@@ -197,7 +197,7 @@ impl Bot {
             address,
             Handshake::WantConfig(config_id),
             HEARTBEAT_EVERY,
-            Some(self.config.connection.read_idle_timeout()),
+            self.config.connection.read_idle_timeout(),
         )
         .await?;
         log::info!("Connected and configured (config_id={})", config_id);
