@@ -1,3 +1,14 @@
+export interface LinkStatus {
+  connected: boolean;
+  connected_since: number | null;
+  last_rx: number | null;
+  last_rx_age_secs: number | null;
+  reconnect_count: number;
+  last_send_ok: boolean | null;
+  last_send_at: number | null;
+  last_send_error: string | null;
+}
+
 export interface Overview {
   node_count: number;
   messages_in: number;
@@ -5,6 +16,7 @@ export interface Overview {
   packets_in: number;
   packets_out: number;
   bot_name: string;
+  link?: LinkStatus;
 }
 
 export interface DashboardNode {

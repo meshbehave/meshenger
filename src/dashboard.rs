@@ -16,7 +16,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::Config;
-use crate::db::{DashboardOverview, Db, MqttFilter};
+use crate::db::{Db, MqttFilter};
 use crate::link_state::{LinkSnapshot, LinkState};
 
 fn to_json<T: Serialize>(value: T) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -74,13 +74,6 @@ pub struct Dashboard {
     local_node_id: Arc<std::sync::atomic::AtomicU32>,
     sse_tx: tokio::sync::broadcast::Sender<()>,
     link_state: Arc<LinkState>,
-}
-
-#[derive(Serialize)]
-struct OverviewResponse {
-    #[serde(flatten)]
-    overview: DashboardOverview,
-    link: LinkSnapshot,
 }
 
 #[derive(Serialize)]
@@ -167,22 +160,172 @@ fn router(state: AppState) -> Router {
     }
 }
 
+/// Runs a blocking DB query off the async workers. The dashboard queries scan large tables
+/// and would otherwise stall every other task on the runtime thread.
+async fn run_db<T, F>(
+    state: &AppState,
+    what: &'static str,
+    query: F,
+) -> Result<Json<serde_json::Value>, StatusCode>
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&Db) -> Result<T, Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
+{
+    let db = Arc::clone(&state.db);
+    match tokio::task::spawn_blocking(move || query(&db)).await {
+        Ok(Ok(value)) => to_json(value),
+        Ok(Err(e)) => {
+            log::error!("Dashboard {} error: {}", what, e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Err(e) => {
+            log::error!("Dashboard {} task failed: {}", what, e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
 async fn handle_overview(
     State(state): State<AppState>,
     Query(params): Query<HoursParam>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let filter = MqttFilter::from_str(&params.mqtt);
-    let overview = state
-        .db
-        .dashboard_overview(params.hours, filter, &state.config.bot.name)
-        .map_err(|e| {
-            log::error!("Dashboard overview error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(OverviewResponse {
-        overview,
-        link: state.link_state.snapshot(),
+    let hours = params.hours;
+    let bot_name = state.config.bot.name.clone();
+    let link = state.link_state.snapshot();
+    let overview = run_db(&state, "overview", move |db| {
+        db.dashboard_overview(hours, filter, &bot_name)
     })
+    .await?;
+    let mut value = overview.0;
+    if let (Some(obj), Ok(link)) = (value.as_object_mut(), serde_json::to_value(link)) {
+        obj.insert("link".to_string(), link);
+    }
+    Ok(Json(value))
+}
+
+async fn handle_nodes(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "nodes", move |db| db.dashboard_nodes(hours, filter)).await
+}
+
+async fn handle_throughput(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "throughput", move |db| {
+        db.dashboard_throughput(hours, filter)
+    })
+    .await
+}
+
+async fn handle_packet_throughput(
+    State(state): State<AppState>,
+    Query(params): Query<PacketThroughputParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    let packet_types: Option<Vec<String>> = params.types.map(|t| {
+        t.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    run_db(&state, "packet throughput", move |db| {
+        db.dashboard_packet_throughput(hours, filter, packet_types.as_deref())
+    })
+    .await
+}
+
+async fn handle_rssi(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "RSSI", move |db| db.dashboard_rssi(hours, filter)).await
+}
+
+async fn handle_snr(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "SNR", move |db| db.dashboard_snr(hours, filter)).await
+}
+
+async fn handle_hops(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "hops", move |db| db.dashboard_hops(hours, filter)).await
+}
+
+async fn handle_positions(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    run_db(&state, "positions", |db| db.dashboard_positions()).await
+}
+
+async fn handle_traceroute_requesters(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let local_node_id = state.local_node_id.load(Ordering::Relaxed);
+    if local_node_id == 0 {
+        return to_json(Vec::<serde_json::Value>::new());
+    }
+
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "traceroute requesters", move |db| {
+        db.dashboard_traceroute_requesters(local_node_id, hours, filter)
+    })
+    .await
+}
+
+async fn handle_traceroute_events(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "traceroute events", move |db| {
+        db.dashboard_traceroute_events(hours, filter, 200)
+    })
+    .await
+}
+
+async fn handle_traceroute_destinations(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = MqttFilter::from_str(&params.mqtt);
+    let hours = params.hours;
+    run_db(&state, "traceroute destinations", move |db| {
+        db.dashboard_traceroute_destinations(hours, filter)
+    })
+    .await
+}
+
+async fn handle_traceroute_sessions(
+    State(state): State<AppState>,
+    Query(params): Query<HoursParam>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let hours = params.hours;
+    run_db(&state, "traceroute sessions", move |db| {
+        db.dashboard_traceroute_sessions(hours, 300)
+    })
+    .await
 }
 
 /// 200 while the read link received bytes recently, 503 otherwise, so a container
@@ -196,167 +339,6 @@ async fn handle_healthz(State(state): State<AppState>) -> (StatusCode, Json<Heal
         StatusCode::SERVICE_UNAVAILABLE
     };
     (status, Json(HealthResponse { ok, link }))
-}
-
-async fn handle_nodes(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let nodes = state
-        .db
-        .dashboard_nodes(params.hours, filter)
-        .map_err(|e| {
-            log::error!("Dashboard nodes error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(nodes)
-}
-
-async fn handle_throughput(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let buckets = state
-        .db
-        .dashboard_throughput(params.hours, filter)
-        .map_err(|e| {
-            log::error!("Dashboard throughput error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(buckets)
-}
-
-async fn handle_packet_throughput(
-    State(state): State<AppState>,
-    Query(params): Query<PacketThroughputParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let packet_types: Option<Vec<String>> = params.types.map(|t| {
-        t.split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
-    let buckets = state
-        .db
-        .dashboard_packet_throughput(params.hours, filter, packet_types.as_deref())
-        .map_err(|e| {
-            log::error!("Dashboard packet throughput error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(buckets)
-}
-
-async fn handle_rssi(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let buckets = state.db.dashboard_rssi(params.hours, filter).map_err(|e| {
-        log::error!("Dashboard RSSI error: {}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    to_json(buckets)
-}
-
-async fn handle_snr(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let buckets = state.db.dashboard_snr(params.hours, filter).map_err(|e| {
-        log::error!("Dashboard SNR error: {}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    to_json(buckets)
-}
-
-async fn handle_hops(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let buckets = state.db.dashboard_hops(params.hours, filter).map_err(|e| {
-        log::error!("Dashboard hops error: {}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    to_json(buckets)
-}
-
-async fn handle_positions(
-    State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let positions = state.db.dashboard_positions().map_err(|e| {
-        log::error!("Dashboard positions error: {}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    to_json(positions)
-}
-
-async fn handle_traceroute_requesters(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let local_node_id = state.local_node_id.load(Ordering::Relaxed);
-    if local_node_id == 0 {
-        return to_json(Vec::<serde_json::Value>::new());
-    }
-
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let rows = state
-        .db
-        .dashboard_traceroute_requesters(local_node_id, params.hours, filter)
-        .map_err(|e| {
-            log::error!("Dashboard traceroute requesters error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(rows)
-}
-
-async fn handle_traceroute_events(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let rows = state
-        .db
-        .dashboard_traceroute_events(params.hours, filter, 200)
-        .map_err(|e| {
-            log::error!("Dashboard traceroute events error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(rows)
-}
-
-async fn handle_traceroute_destinations(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let filter = MqttFilter::from_str(&params.mqtt);
-    let rows = state
-        .db
-        .dashboard_traceroute_destinations(params.hours, filter)
-        .map_err(|e| {
-            log::error!("Dashboard traceroute destinations error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(rows)
-}
-
-async fn handle_traceroute_sessions(
-    State(state): State<AppState>,
-    Query(params): Query<HoursParam>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let rows = state
-        .db
-        .dashboard_traceroute_sessions(params.hours, 300)
-        .map_err(|e| {
-            log::error!("Dashboard traceroute sessions error: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    to_json(rows)
 }
 
 async fn handle_queue(State(state): State<AppState>) -> Json<QueueResponse> {

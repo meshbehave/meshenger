@@ -11,6 +11,21 @@ use crate::util::parse_node_id;
 /// carries it.
 const RF_RECENT_SECS: i64 = 24 * 3600;
 
+/// Per-node lookups on idx_packets_rf_last_seen and idx_packets_rf_hops_lookup. A window
+/// function over every packet costs seconds on millions of rows.
+const LAST_RF_SEEN_SQL: &str = "(SELECT p.timestamp FROM packets p
+        WHERE p.from_node = n.node_id AND p.direction = 'in' AND p.via_mqtt = 0
+        ORDER BY p.timestamp DESC, p.id DESC LIMIT 1)";
+
+const LAST_HOP_SQL: &str = "(SELECT p.hop_count FROM packets p
+        WHERE p.from_node = n.node_id AND p.direction = 'in' AND p.via_mqtt = 0
+          AND p.hop_count IS NOT NULL
+        ORDER BY p.timestamp DESC, p.id DESC LIMIT 1)";
+
+/// Served as a covering scan by idx_packets_rf_hops_stats.
+const RF_HOPS_OF_NODE_SQL: &str = "p.from_node = n.node_id AND p.direction = 'in'
+        AND p.via_mqtt = 0 AND p.hop_count IS NOT NULL";
+
 #[derive(Debug, Clone, Copy)]
 pub enum MqttFilter {
     All,
@@ -217,6 +232,11 @@ impl Db {
 
             CREATE INDEX IF NOT EXISTS idx_packets_rf_hops_stats
             ON packets (direction, via_mqtt, from_node, hop_count)
+            WHERE hop_count IS NOT NULL;
+
+            -- Windowed hop queries: a covering range scan on timestamp.
+            CREATE INDEX IF NOT EXISTS idx_packets_hops_window
+            ON packets (direction, timestamp, via_mqtt, from_node, hop_count)
             WHERE hop_count IS NOT NULL;",
         )?;
 
@@ -853,23 +873,7 @@ impl Db {
         };
 
         let query = format!(
-            "WITH rf_last AS (
-                SELECT
-                    from_node,
-                    timestamp,
-                    ROW_NUMBER() OVER (PARTITION BY from_node ORDER BY timestamp DESC, id DESC) AS rn
-                FROM packets
-                WHERE direction = 'in' AND via_mqtt = 0
-             ),
-             rf_hops AS (
-                SELECT
-                    from_node,
-                    hop_count,
-                    ROW_NUMBER() OVER (PARTITION BY from_node ORDER BY timestamp DESC, id DESC) AS rn
-                FROM packets
-                WHERE direction = 'in' AND via_mqtt = 0 AND hop_count IS NOT NULL
-             ),
-             rf_stats AS (
+            "WITH rf_stats AS (
                 SELECT
                     from_node,
                     MIN(hop_count) AS min_hop,
@@ -881,17 +885,18 @@ impl Db {
                 GROUP BY from_node
              )
              SELECT
-                n.node_id, n.short_name, n.long_name, n.last_seen, lr.timestamp AS last_rf_seen, n.latitude, n.longitude, n.via_mqtt,
-                lh.hop_count AS last_hop,
+                n.node_id, n.short_name, n.long_name, n.last_seen,
+                {last_rf_seen} AS last_rf_seen,
+                n.latitude, n.longitude, n.via_mqtt,
+                {last_hop} AS last_hop,
                 rs.min_hop,
                 rs.avg_hop,
                 COALESCE(rs.hop_samples, 0) AS hop_samples
              FROM nodes n
-             LEFT JOIN rf_last lr ON lr.from_node = n.node_id AND lr.rn = 1
-             LEFT JOIN rf_hops lh ON lh.from_node = n.node_id AND lh.rn = 1
              LEFT JOIN rf_stats rs ON rs.from_node = n.node_id
-             {} ORDER BY n.last_seen DESC",
-            where_clause
+             {where_clause} ORDER BY n.last_seen DESC, n.node_id",
+            last_rf_seen = LAST_RF_SEEN_SQL,
+            last_hop = LAST_HOP_SQL,
         );
         let mut stmt = conn.prepare(&query)?;
         let nodes = stmt
@@ -1148,47 +1153,23 @@ impl Db {
         &self,
     ) -> Result<Vec<DashboardNode>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "WITH rf_last AS (
-                SELECT
-                    from_node,
-                    timestamp,
-                    ROW_NUMBER() OVER (PARTITION BY from_node ORDER BY timestamp DESC, id DESC) AS rn
-                FROM packets
-                WHERE direction = 'in' AND via_mqtt = 0
-             ),
-             rf_hops AS (
-                SELECT
-                    from_node,
-                    hop_count,
-                    ROW_NUMBER() OVER (PARTITION BY from_node ORDER BY timestamp DESC, id DESC) AS rn
-                FROM packets
-                WHERE direction = 'in' AND via_mqtt = 0 AND hop_count IS NOT NULL
-             ),
-             rf_stats AS (
-                SELECT
-                    from_node,
-                    MIN(hop_count) AS min_hop,
-                    AVG(hop_count) AS avg_hop,
-                    COUNT(*) AS hop_samples
-                FROM packets
-                WHERE direction = 'in' AND via_mqtt = 0 AND hop_count IS NOT NULL
-                GROUP BY from_node
-             )
-             SELECT
-                n.node_id, n.short_name, n.long_name, n.last_seen, lr.timestamp AS last_rf_seen, n.latitude, n.longitude, n.via_mqtt,
-                lh.hop_count AS last_hop,
-                rs.min_hop,
-                rs.avg_hop,
-                COALESCE(rs.hop_samples, 0) AS hop_samples
-             FROM nodes n
-             LEFT JOIN rf_last lr ON lr.from_node = n.node_id AND lr.rn = 1
-             LEFT JOIN rf_hops lh ON lh.from_node = n.node_id AND lh.rn = 1
-             LEFT JOIN rf_stats rs ON rs.from_node = n.node_id
-             WHERE n.latitude IS NOT NULL AND n.longitude IS NOT NULL
-               AND (n.latitude != 0.0 OR n.longitude != 0.0)
-             ORDER BY n.last_seen DESC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT
+                    n.node_id, n.short_name, n.long_name, n.last_seen,
+                    {last_rf_seen} AS last_rf_seen,
+                    n.latitude, n.longitude, n.via_mqtt,
+                    {last_hop} AS last_hop,
+                    (SELECT MIN(p.hop_count) FROM packets p WHERE {rf_hops}) AS min_hop,
+                    (SELECT AVG(p.hop_count) FROM packets p WHERE {rf_hops}) AS avg_hop,
+                    (SELECT COUNT(*) FROM packets p WHERE {rf_hops}) AS hop_samples
+                 FROM nodes n
+                 WHERE n.latitude IS NOT NULL AND n.longitude IS NOT NULL
+                   AND (n.latitude != 0.0 OR n.longitude != 0.0)
+                 ORDER BY n.last_seen DESC, n.node_id",
+            last_rf_seen = LAST_RF_SEEN_SQL,
+            last_hop = LAST_HOP_SQL,
+            rf_hops = RF_HOPS_OF_NODE_SQL,
+        ))?;
         let nodes = stmt
             .query_map([], |row| {
                 let nid: i64 = row.get(0)?;
@@ -2914,6 +2895,190 @@ mod tests {
         assert_eq!(nodes_all[0].min_hop, Some(1));
         assert_eq!(nodes_all[0].avg_hop, Some(2.0));
         assert_eq!(nodes_all[0].hop_samples, 2);
+    }
+
+    /// The window-function queries the dashboard used before the per-node rewrite. Kept
+    /// as the reference the new SQL must reproduce.
+    const LEGACY_NODES_SQL: &str = "WITH rf_last AS (
+            SELECT from_node, timestamp,
+                ROW_NUMBER() OVER (PARTITION BY from_node ORDER BY timestamp DESC, id DESC) AS rn
+            FROM packets WHERE direction = 'in' AND via_mqtt = 0
+         ),
+         rf_hops AS (
+            SELECT from_node, hop_count,
+                ROW_NUMBER() OVER (PARTITION BY from_node ORDER BY timestamp DESC, id DESC) AS rn
+            FROM packets WHERE direction = 'in' AND via_mqtt = 0 AND hop_count IS NOT NULL
+         ),
+         rf_stats AS (
+            SELECT from_node, MIN(hop_count) AS min_hop, AVG(hop_count) AS avg_hop,
+                COUNT(*) AS hop_samples
+            FROM packets
+            WHERE direction = 'in' AND via_mqtt = 0 AND hop_count IS NOT NULL
+              AND timestamp > ?1
+            GROUP BY from_node
+         )
+         SELECT n.node_id, n.short_name, n.long_name, n.last_seen, lr.timestamp AS last_rf_seen,
+            n.latitude, n.longitude, n.via_mqtt, lh.hop_count AS last_hop,
+            rs.min_hop, rs.avg_hop, COALESCE(rs.hop_samples, 0) AS hop_samples
+         FROM nodes n
+         LEFT JOIN rf_last lr ON lr.from_node = n.node_id AND lr.rn = 1
+         LEFT JOIN rf_hops lh ON lh.from_node = n.node_id AND lh.rn = 1
+         LEFT JOIN rf_stats rs ON rs.from_node = n.node_id
+         WHERE (?2 = 'all' OR (?2 = 'local' AND n.via_mqtt = 0) OR (?2 = 'mqtt' AND n.via_mqtt = 1))
+           AND (?3 = 0 OR (n.latitude IS NOT NULL AND n.longitude IS NOT NULL
+                AND (n.latitude != 0.0 OR n.longitude != 0.0)))
+         ORDER BY n.last_seen DESC";
+
+    fn legacy_nodes(
+        db: &Db,
+        since: i64,
+        filter: &str,
+        positions_only: bool,
+        stats_since: i64,
+    ) -> Vec<serde_json::Value> {
+        let conn = db.conn.lock().unwrap();
+        // Positions used an unwindowed rf_stats; emulate by passing since = 0.
+        let since = if positions_only { stats_since } else { since };
+        let mut stmt = conn.prepare(LEGACY_NODES_SQL).unwrap();
+        let rows = stmt
+            .query_map(params![since, filter, positions_only as i64], |row| {
+                let nid: i64 = row.get(0)?;
+                Ok(DashboardNode {
+                    node_id: format!("!{:08x}", nid as u32),
+                    short_name: row.get(1)?,
+                    long_name: row.get(2)?,
+                    last_seen: row.get(3)?,
+                    last_rf_seen: row.get(4)?,
+                    latitude: row.get(5)?,
+                    longitude: row.get(6)?,
+                    via_mqtt: row.get::<_, i64>(7)? != 0,
+                    last_hop: row.get::<_, Option<i64>>(8)?.map(|h| h as u32),
+                    min_hop: row.get::<_, Option<i64>>(9)?.map(|h| h as u32),
+                    avg_hop: row.get(10)?,
+                    hop_samples: row.get::<_, i64>(11)? as u32,
+                })
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.into_iter()
+            .map(|n| serde_json::to_value(n).unwrap())
+            .collect()
+    }
+
+    fn to_values(nodes: Vec<DashboardNode>) -> Vec<serde_json::Value> {
+        nodes
+            .into_iter()
+            .map(|n| serde_json::to_value(n).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_dashboard_node_queries_match_the_window_function_versions() {
+        let db = setup_db();
+        let now = Utc::now().timestamp();
+        {
+            let conn = db.conn.lock().unwrap();
+            // (node, last_seen, via_mqtt, position)
+            let nodes = [
+                (1, now - 10, 0, Some((10.0, 20.0))),
+                (2, now - 20, 0, None),
+                (3, now - 30, 1, Some((11.0, 21.0))),
+                (4, now - 40, 0, Some((0.0, 0.0))),
+                (5, now - 50, 1, None),
+                (6, now - 60, 0, Some((12.0, 22.0))),
+                (7, now - 70, 0, None),
+            ];
+            for (id, seen, mqtt, pos) in nodes {
+                conn.execute(
+                    "INSERT INTO nodes (node_id, short_name, long_name, first_seen, last_seen,
+                        via_mqtt, latitude, longitude) VALUES (?1, 'S', 'L', 0, ?2, ?3, ?4, ?5)",
+                    params![id, seen, mqtt, pos.map(|p| p.0), pos.map(|p| p.1)],
+                )
+                .unwrap();
+            }
+            // (node, age secs, direction, via_mqtt, hop_count): several RF and MQTT packets,
+            // packets without hops, an outgoing one, and a node (7) with no packets at all.
+            let packets = [
+                (1, 7200, "in", 0, Some(3)),
+                (1, 5400, "in", 0, Some(1)),
+                (1, 3600, "in", 0, Some(2)),
+                (1, 1800, "in", 0, None),
+                (1, 600, "in", 1, Some(5)),
+                (1, 100, "out", 0, Some(0)),
+                (2, 90_000, "in", 0, Some(4)),
+                (2, 80_000, "in", 0, Some(4)),
+                (2, 500, "in", 1, Some(1)),
+                (3, 4000, "in", 1, Some(2)),
+                (3, 3000, "in", 1, None),
+                (3, 2000, "in", 0, None),
+                (4, 300_000, "in", 0, Some(7)),
+                (4, 200, "in", 0, Some(0)),
+                (4, 200, "in", 0, Some(6)),
+                (5, 1000, "in", 1, Some(3)),
+                (5, 900, "in", 1, Some(3)),
+                (6, 86_000, "in", 0, Some(2)),
+                (6, 85_000, "in", 0, Some(2)),
+                (6, 84_000, "in", 0, Some(3)),
+                (6, 60, "in", 0, None),
+                (6, 61, "in", 0, Some(1)),
+                (8, 100, "in", 0, Some(1)),
+                (2, 50, "in", 0, None),
+            ];
+            for (node, age, dir, mqtt, hops) in packets {
+                conn.execute(
+                    "INSERT INTO packets (timestamp, from_node, channel, text, direction,
+                        via_mqtt, hop_count, packet_type) VALUES (?1, ?2, 0, '', ?3, ?4, ?5, 'text')",
+                    params![now - age, node, dir, mqtt, hops],
+                )
+                .unwrap();
+            }
+        }
+
+        for (hours, filter, name) in [
+            (0, MqttFilter::All, "all"),
+            (1, MqttFilter::All, "all"),
+            (24, MqttFilter::All, "all"),
+            (24, MqttFilter::LocalOnly, "local"),
+            (24, MqttFilter::MqttOnly, "mqtt"),
+            (0, MqttFilter::LocalOnly, "local"),
+        ] {
+            let since = if hours == 0 {
+                0
+            } else {
+                Utc::now().timestamp() - hours as i64 * 3600
+            };
+            let new = to_values(db.dashboard_nodes(hours, filter).unwrap());
+            let old = legacy_nodes(&db, since, name, false, 0);
+            assert!(!new.is_empty() || name == "mqtt");
+            assert_eq!(new, old, "nodes hours={hours} filter={name}");
+        }
+
+        let new = to_values(db.dashboard_positions().unwrap());
+        let old = legacy_nodes(&db, 0, "all", true, 0);
+        assert_eq!(new.len(), 3);
+        assert_eq!(new, old, "positions");
+    }
+
+    #[test]
+    fn test_dashboard_hops_window_index_is_used() {
+        let db = setup_db();
+        let conn = db.conn.lock().unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT hop_count, COUNT(*) FROM packets
+                 WHERE direction = 'in' AND hop_count IS NOT NULL AND timestamp > 5
+                 GROUP BY hop_count ORDER BY hop_count",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|d| d.contains("idx_packets_hops_window")),
+            "{plan:?}"
+        );
     }
 
     #[test]

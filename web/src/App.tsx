@@ -23,8 +23,11 @@ import { HopChart } from "./components/HopChart";
 import { NodeTable } from "./components/NodeTable";
 import { NodeMap } from "./components/NodeMap";
 import { TracerouteTrafficPanel } from "./components/TracerouteTrafficPanel";
+import { coalesce, singleFlight } from "./utils/refreshGate";
 
 const REFRESH_INTERVAL = 30_000;
+// The server already limits refresh events; this keeps a slow tab from refetching on each one.
+const SSE_REFETCH_MIN_INTERVAL = 10_000;
 
 function App() {
   const [mqtt, setMqtt] = useState<MqttFilterValue>("all");
@@ -106,24 +109,35 @@ function App() {
   }, [params, packetFilter]);
 
   useEffect(() => {
+    // One fetch at a time per selection: a slow server must not pile up requests.
+    const guardedFetch = singleFlight(
+      fetchAll,
+      () => `${params.toString()}|${packetFilter}`,
+    );
+    const onRefreshEvent = coalesce(
+      () => void guardedFetch(),
+      SSE_REFETCH_MIN_INTERVAL,
+    );
+
     // Schedule initial fetch on next tick to avoid sync setState in effect body.
     const initialFetchId = setTimeout(() => {
-      void fetchAll();
+      void guardedFetch();
     }, 0);
 
     // Use SSE for real-time updates, with polling as fallback
     const es = new EventSource("/api/events");
-    es.addEventListener("refresh", () => fetchAll());
+    es.addEventListener("refresh", onRefreshEvent);
 
     // Fallback polling in case SSE disconnects silently
-    const id = setInterval(fetchAll, REFRESH_INTERVAL);
+    const id = setInterval(() => void guardedFetch(), REFRESH_INTERVAL);
 
     return () => {
       es.close();
+      onRefreshEvent.cancel();
       clearTimeout(initialFetchId);
       clearInterval(id);
     };
-  }, [fetchAll]);
+  }, [fetchAll, params, packetFilter]);
 
   return (
     <div className="min-h-screen bg-slate-900 text-slate-200">
