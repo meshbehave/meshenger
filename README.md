@@ -126,6 +126,7 @@ units = "metric"                 # or "imperial"
 [dashboard]
 enabled = true
 bind_address = "0.0.0.0:9000"   # Address for the dashboard web server
+timezone_offset_minutes = 480   # Chart labels in local time: minutes from UTC (480 = UTC+8)
 ```
 
 Run `cd web && npm run build` once to build the frontend, then access the dashboard at `http://localhost:9000`. For development, run `cd web && npm run dev` for hot-reload at `:5173` with API proxy to `:9000`.

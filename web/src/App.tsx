@@ -30,7 +30,7 @@ const REFRESH_INTERVAL = 30_000;
 const SSE_REFETCH_MIN_INTERVAL = 10_000;
 
 function App() {
-  const [mqtt, setMqtt] = useState<MqttFilterValue>("all");
+  const [mqtt, setMqtt] = useState<MqttFilterValue>("local");
   const [hours, setHours] = useState<HoursValue>(24);
   const [packetFilter, setPacketFilter] = useState<PacketTypeFilter>("all");
   const [overview, setOverview] = useState<Overview | null>(null);

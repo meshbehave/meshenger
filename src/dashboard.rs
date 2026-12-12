@@ -12,7 +12,6 @@ use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::Config;
@@ -151,12 +150,9 @@ fn router(state: AppState) -> Router {
     // Serve static files from web/dist/ if the directory exists (prod mode)
     if std::path::Path::new("web/dist/index.html").exists() {
         let serve_dir = ServeDir::new("web/dist").fallback(ServeFile::new("web/dist/index.html"));
-        api_routes
-            .fallback_service(serve_dir)
-            .layer(CorsLayer::permissive())
-            .with_state(state)
+        api_routes.fallback_service(serve_dir).with_state(state)
     } else {
-        api_routes.layer(CorsLayer::permissive()).with_state(state)
+        api_routes.with_state(state)
     }
 }
 
@@ -219,8 +215,9 @@ async fn handle_throughput(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let filter = MqttFilter::from_str(&params.mqtt);
     let hours = params.hours;
+    let tz = state.config.dashboard.timezone_offset_minutes;
     run_db(&state, "throughput", move |db| {
-        db.dashboard_throughput(hours, filter)
+        db.dashboard_throughput(hours, filter, tz)
     })
     .await
 }
@@ -237,8 +234,9 @@ async fn handle_packet_throughput(
             .filter(|s| !s.is_empty())
             .collect()
     });
+    let tz = state.config.dashboard.timezone_offset_minutes;
     run_db(&state, "packet throughput", move |db| {
-        db.dashboard_packet_throughput(hours, filter, packet_types.as_deref())
+        db.dashboard_packet_throughput(hours, filter, packet_types.as_deref(), tz)
     })
     .await
 }
@@ -435,5 +433,18 @@ mod tests {
         assert_eq!(body["link"]["reconnect_count"], 0);
         assert_eq!(body["link"]["last_send_ok"], false);
         assert_eq!(body["link"]["last_send_error"], "write link closed");
+    }
+
+    #[tokio::test]
+    async fn api_sends_no_cors_headers() {
+        let base = serve(Arc::new(LinkState::new())).await;
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/api/queue"))
+            .header("Origin", "https://example.invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
     }
 }

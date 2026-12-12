@@ -29,7 +29,7 @@ export function OverviewCards({ overview, queue, hours }: Props) {
   const label = hoursLabel(hours);
   return (
     <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
-      <Card title="Total Nodes" value={overview?.node_count ?? "—"} />
+      <Card title={`Nodes (${label})`} value={overview?.node_count ?? "—"} />
       <Card
         title={`Messages In (${label})`}
         value={overview?.messages_in ?? "—"}

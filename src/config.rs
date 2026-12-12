@@ -23,6 +23,13 @@ pub struct DashboardConfig {
     pub enabled: bool,
     #[serde(default = "default_dashboard_bind")]
     pub bind_address: String,
+    /// Offset from UTC, in minutes, applied to chart time buckets so hourly labels are local.
+    #[serde(default = "default_timezone_offset_minutes")]
+    pub timezone_offset_minutes: i32,
+}
+
+fn default_timezone_offset_minutes() -> i32 {
+    480
 }
 
 impl Default for DashboardConfig {
@@ -30,6 +37,7 @@ impl Default for DashboardConfig {
         Self {
             enabled: false,
             bind_address: default_dashboard_bind(),
+            timezone_offset_minutes: default_timezone_offset_minutes(),
         }
     }
 }

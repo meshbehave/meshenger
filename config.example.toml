@@ -83,6 +83,9 @@ scope = "both"
 # [dashboard]
 # enabled = true
 # bind_address = "0.0.0.0:9000"     # Address for the dashboard web server
+# Chart time buckets (hourly/daily labels) are shifted by this many minutes from UTC, so they
+# read in local time even when the container runs on UTC. 480 = UTC+8 (Asia/Taipei).
+# timezone_offset_minutes = 480
 
 # ============================================================================
 # BRIDGES - Connect mesh to external platforms

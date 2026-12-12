@@ -26,6 +26,16 @@ const LAST_HOP_SQL: &str = "(SELECT p.hop_count FROM packets p
 const RF_HOPS_OF_NODE_SQL: &str = "p.from_node = n.node_id AND p.direction = 'in'
         AND p.via_mqtt = 0 AND p.hop_count IS NOT NULL";
 
+/// Time bucket label in local time. `?2` is the offset from UTC in seconds, so labels
+/// follow the configured timezone even when the host (or container) runs on UTC.
+fn bucket_expr(hours: u32) -> &'static str {
+    if hours > 48 {
+        "strftime('%Y-%m-%d', timestamp + ?2, 'unixepoch')"
+    } else {
+        "strftime('%Y-%m-%d %H:00', timestamp + ?2, 'unixepoch')"
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum MqttFilter {
     All,
@@ -809,7 +819,6 @@ impl Db {
         bot_name: &str,
     ) -> Result<DashboardOverview, Box<dyn std::error::Error + Send + Sync>> {
         let conn = self.conn.lock().unwrap();
-        let node_count: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
         let since = if hours == 0 {
             0
         } else {
@@ -817,6 +826,14 @@ impl Db {
         };
 
         let mqtt_clause = filter.sql_clause();
+
+        // The same window and MQTT filter as the other cards. via_mqtt is a column of
+        // both tables, so the filter clause applies to nodes as well.
+        let query_nodes = format!(
+            "SELECT COUNT(*) FROM nodes WHERE last_seen > ?1{}",
+            mqtt_clause
+        );
+        let node_count: i64 = conn.query_row(&query_nodes, params![since], |row| row.get(0))?;
 
         // Text messages only
         let query_msg_in = format!(
@@ -931,6 +948,7 @@ impl Db {
         &self,
         hours: u32,
         filter: MqttFilter,
+        tz_offset_minutes: i32,
     ) -> Result<Vec<ThroughputBucket>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = self.conn.lock().unwrap();
         let since = if hours == 0 {
@@ -939,11 +957,8 @@ impl Db {
             Utc::now().timestamp() - (hours as i64 * 3600)
         };
 
-        let bucket_expr = if hours > 48 {
-            "strftime('%Y-%m-%d', timestamp, 'unixepoch')"
-        } else {
-            "strftime('%Y-%m-%d %H:00', timestamp, 'unixepoch')"
-        };
+        let bucket_expr = bucket_expr(hours);
+        let tz_offset_secs = i64::from(tz_offset_minutes.clamp(-14 * 60, 14 * 60)) * 60;
 
         let query = format!(
             "SELECT
@@ -959,7 +974,7 @@ impl Db {
         );
         let mut stmt = conn.prepare(&query)?;
         let buckets = stmt
-            .query_map(params![since], |row| {
+            .query_map(params![since, tz_offset_secs], |row| {
                 Ok(ThroughputBucket {
                     hour: row.get(0)?,
                     incoming: row.get::<_, i64>(1)? as u64,
@@ -976,6 +991,7 @@ impl Db {
         hours: u32,
         filter: MqttFilter,
         packet_types: Option<&[String]>,
+        tz_offset_minutes: i32,
     ) -> Result<Vec<ThroughputBucket>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = self.conn.lock().unwrap();
         let since = if hours == 0 {
@@ -984,11 +1000,8 @@ impl Db {
             Utc::now().timestamp() - (hours as i64 * 3600)
         };
 
-        let bucket_expr = if hours > 48 {
-            "strftime('%Y-%m-%d', timestamp, 'unixepoch')"
-        } else {
-            "strftime('%Y-%m-%d %H:00', timestamp, 'unixepoch')"
-        };
+        let bucket_expr = bucket_expr(hours);
+        let tz_offset_secs = i64::from(tz_offset_minutes.clamp(-14 * 60, 14 * 60)) * 60;
 
         const VALID_PACKET_TYPES: &[&str] = &[
             "text",
@@ -1031,7 +1044,7 @@ impl Db {
         );
         let mut stmt = conn.prepare(&query)?;
         let buckets = stmt
-            .query_map(params![since], |row| {
+            .query_map(params![since, tz_offset_secs], |row| {
                 Ok(ThroughputBucket {
                     hour: row.get(0)?,
                     incoming: row.get::<_, i64>(1)? as u64,
@@ -3081,6 +3094,78 @@ mod tests {
         );
     }
 
+    fn insert_text_at(db: &Db, timestamp: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO packets (timestamp, from_node, channel, text, direction, via_mqtt,
+                packet_type) VALUES (?1, 1, 0, 'x', 'in', 0, 'text')",
+            params![timestamp],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_time_buckets_follow_the_timezone_offset() {
+        let db = setup_db();
+        // 2024-01-01 23:30:00 UTC
+        insert_text_at(&db, 1_704_151_800);
+
+        let hourly = |tz| {
+            db.dashboard_throughput(0, MqttFilter::All, tz).unwrap()[0]
+                .hour
+                .clone()
+        };
+        assert_eq!(hourly(0), "2024-01-01 23:00");
+        assert_eq!(hourly(480), "2024-01-02 07:00");
+        assert_eq!(hourly(-300), "2024-01-01 18:00");
+        // Half-hour zones shift the hour label's date and minute-of-hour correctly.
+        assert_eq!(hourly(330), "2024-01-02 05:00");
+
+        let packets = db
+            .dashboard_packet_throughput(0, MqttFilter::All, None, 480)
+            .unwrap();
+        assert_eq!(packets[0].hour, "2024-01-02 07:00");
+
+        let daily = db
+            .dashboard_throughput(24 * 5000, MqttFilter::All, 480)
+            .unwrap();
+        assert_eq!(daily[0].hour, "2024-01-02");
+        let daily_utc = db
+            .dashboard_throughput(24 * 5000, MqttFilter::All, 0)
+            .unwrap();
+        assert_eq!(daily_utc[0].hour, "2024-01-01");
+    }
+
+    #[test]
+    fn test_overview_node_count_respects_window_and_filter() {
+        let db = setup_db();
+        let now = Utc::now().timestamp();
+        for (id, age, mqtt) in [
+            (1i64, 60, 0),
+            (2, 3600 * 2, 1),
+            (3, 3600 * 30, 0),
+            (4, 3600 * 100, 1),
+        ] {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO nodes (node_id, first_seen, last_seen, via_mqtt) VALUES (?1, 0, ?2, ?3)",
+                params![id, now - age, mqtt],
+            )
+            .unwrap();
+        }
+        let count = |hours, filter| {
+            db.dashboard_overview(hours, filter, "T")
+                .unwrap()
+                .node_count
+        };
+        assert_eq!(count(24, MqttFilter::All), 2);
+        assert_eq!(count(24, MqttFilter::LocalOnly), 1);
+        assert_eq!(count(24, MqttFilter::MqttOnly), 1);
+        assert_eq!(count(72, MqttFilter::All), 3);
+        assert_eq!(count(0, MqttFilter::All), 4);
+        assert_eq!(count(0, MqttFilter::MqttOnly), 2);
+    }
+
     #[test]
     fn test_dashboard_throughput() {
         let db = setup_db();
@@ -3128,7 +3213,7 @@ mod tests {
         )
         .unwrap();
 
-        let buckets = db.dashboard_throughput(24, MqttFilter::All).unwrap();
+        let buckets = db.dashboard_throughput(24, MqttFilter::All, 0).unwrap();
         assert!(!buckets.is_empty());
         let total_in: u64 = buckets.iter().map(|b| b.incoming).sum();
         let total_out: u64 = buckets.iter().map(|b| b.outgoing).sum();
@@ -3184,7 +3269,7 @@ mod tests {
 
         // All types
         let buckets = db
-            .dashboard_packet_throughput(24, MqttFilter::All, None)
+            .dashboard_packet_throughput(24, MqttFilter::All, None, 0)
             .unwrap();
         let total_in: u64 = buckets.iter().map(|b| b.incoming).sum();
         assert_eq!(total_in, 3);
@@ -3192,7 +3277,7 @@ mod tests {
         // Filter to specific types
         let types = vec!["position".to_string(), "telemetry".to_string()];
         let buckets = db
-            .dashboard_packet_throughput(24, MqttFilter::All, Some(&types))
+            .dashboard_packet_throughput(24, MqttFilter::All, Some(&types), 0)
             .unwrap();
         let total_in: u64 = buckets.iter().map(|b| b.incoming).sum();
         assert_eq!(total_in, 2);
@@ -3377,14 +3462,14 @@ mod tests {
         // Invalid type names should be silently filtered out, returning empty
         let types = vec!["'; DROP TABLE packets; --".to_string()];
         let buckets = db
-            .dashboard_packet_throughput(24, MqttFilter::All, Some(&types))
+            .dashboard_packet_throughput(24, MqttFilter::All, Some(&types), 0)
             .unwrap();
         assert!(buckets.is_empty());
 
         // Mix of valid and invalid — only valid types are used
         let types = vec!["text".to_string(), "fake_injection".to_string()];
         let buckets = db
-            .dashboard_packet_throughput(24, MqttFilter::All, Some(&types))
+            .dashboard_packet_throughput(24, MqttFilter::All, Some(&types), 0)
             .unwrap();
         let total_in: u64 = buckets.iter().map(|b| b.incoming).sum();
         assert_eq!(total_in, 1);
