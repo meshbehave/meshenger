@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::bridge::{MeshMessageSender, OutgoingMessageReceiver};
 use crate::config::Config;
 use crate::db::Db;
+use crate::link_state::LinkState;
 use crate::module::ModuleRegistry;
 
 mod backoff;
@@ -51,6 +52,8 @@ pub struct Bot {
     traceroute: TracerouteState,
     /// Limits NodeDiscovered dispatches triggered by live traffic
     live_discovery: LiveDiscovery,
+    /// Read link health for the dashboard and /healthz
+    link_state: Arc<LinkState>,
     /// Node ID of the connected local node (0 until MyInfo is received)
     local_node_id: Arc<AtomicU32>,
 }
@@ -72,6 +75,7 @@ impl Bot {
             notifier: DashboardNotifier::new(),
             traceroute: TracerouteState::new(),
             live_discovery: LiveDiscovery::new(),
+            link_state: Arc::new(LinkState::new()),
             local_node_id: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -79,6 +83,11 @@ impl Bot {
     /// Returns a shared handle to the queue depth counter (for the dashboard).
     pub fn queue_depth(&self) -> Arc<AtomicUsize> {
         self.outgoing.depth_handle()
+    }
+
+    /// Returns the shared read-link state (for the dashboard).
+    pub fn link_state(&self) -> Arc<LinkState> {
+        Arc::clone(&self.link_state)
     }
 
     /// Returns the currently connected local node ID handle (0 until connected).
@@ -116,4 +125,9 @@ impl Bot {
     fn queue_message(&self, msg: OutgoingMeshMessage) {
         self.outgoing.push(msg);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_config_for_dashboard() -> Config {
+    tests::test_config()
 }

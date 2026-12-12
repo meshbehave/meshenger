@@ -16,7 +16,8 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::Config;
-use crate::db::{Db, MqttFilter};
+use crate::db::{DashboardOverview, Db, MqttFilter};
+use crate::link_state::{LinkSnapshot, LinkState};
 
 fn to_json<T: Serialize>(value: T) -> Result<Json<serde_json::Value>, StatusCode> {
     serde_json::to_value(value).map(Json).map_err(|e| {
@@ -32,6 +33,7 @@ struct AppState {
     queue_depth: Arc<AtomicUsize>,
     local_node_id: Arc<std::sync::atomic::AtomicU32>,
     sse_tx: tokio::sync::broadcast::Sender<()>,
+    link_state: Arc<LinkState>,
 }
 
 fn default_mqtt() -> String {
@@ -71,6 +73,21 @@ pub struct Dashboard {
     queue_depth: Arc<AtomicUsize>,
     local_node_id: Arc<std::sync::atomic::AtomicU32>,
     sse_tx: tokio::sync::broadcast::Sender<()>,
+    link_state: Arc<LinkState>,
+}
+
+#[derive(Serialize)]
+struct OverviewResponse {
+    #[serde(flatten)]
+    overview: DashboardOverview,
+    link: LinkSnapshot,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    ok: bool,
+    #[serde(flatten)]
+    link: LinkSnapshot,
 }
 
 impl Dashboard {
@@ -80,6 +97,7 @@ impl Dashboard {
         queue_depth: Arc<AtomicUsize>,
         local_node_id: Arc<std::sync::atomic::AtomicU32>,
         sse_tx: tokio::sync::broadcast::Sender<()>,
+        link_state: Arc<LinkState>,
     ) -> Self {
         Self {
             config,
@@ -87,6 +105,7 @@ impl Dashboard {
             queue_depth,
             local_node_id,
             sse_tx,
+            link_state,
         }
     }
 
@@ -100,46 +119,51 @@ impl Dashboard {
             queue_depth: self.queue_depth,
             local_node_id: self.local_node_id,
             sse_tx: self.sse_tx,
+            link_state: self.link_state,
         };
 
-        let api_routes = Router::new()
-            .route("/api/overview", get(handle_overview))
-            .route("/api/nodes", get(handle_nodes))
-            .route("/api/throughput", get(handle_throughput))
-            .route("/api/packet-throughput", get(handle_packet_throughput))
-            .route("/api/rssi", get(handle_rssi))
-            .route("/api/snr", get(handle_snr))
-            .route("/api/hops", get(handle_hops))
-            .route(
-                "/api/traceroute-requesters",
-                get(handle_traceroute_requesters),
-            )
-            .route("/api/traceroute-events", get(handle_traceroute_events))
-            .route(
-                "/api/traceroute-destinations",
-                get(handle_traceroute_destinations),
-            )
-            .route("/api/traceroute-sessions", get(handle_traceroute_sessions))
-            .route("/api/positions", get(handle_positions))
-            .route("/api/queue", get(handle_queue))
-            .route("/api/events", get(handle_sse));
-
-        // Serve static files from web/dist/ if the directory exists (prod mode)
-        let app = if std::path::Path::new("web/dist/index.html").exists() {
-            let serve_dir =
-                ServeDir::new("web/dist").fallback(ServeFile::new("web/dist/index.html"));
-            api_routes
-                .fallback_service(serve_dir)
-                .layer(CorsLayer::permissive())
-                .with_state(state)
-        } else {
-            api_routes.layer(CorsLayer::permissive()).with_state(state)
-        };
+        let app = router(state);
 
         let listener = tokio::net::TcpListener::bind(bind).await?;
         log::info!("Dashboard listening on {}", bind);
         axum::serve(listener, app).await?;
         Ok(())
+    }
+}
+
+fn router(state: AppState) -> Router {
+    let api_routes = Router::new()
+        .route("/api/overview", get(handle_overview))
+        .route("/api/nodes", get(handle_nodes))
+        .route("/api/throughput", get(handle_throughput))
+        .route("/api/packet-throughput", get(handle_packet_throughput))
+        .route("/api/rssi", get(handle_rssi))
+        .route("/api/snr", get(handle_snr))
+        .route("/api/hops", get(handle_hops))
+        .route(
+            "/api/traceroute-requesters",
+            get(handle_traceroute_requesters),
+        )
+        .route("/api/traceroute-events", get(handle_traceroute_events))
+        .route(
+            "/api/traceroute-destinations",
+            get(handle_traceroute_destinations),
+        )
+        .route("/api/traceroute-sessions", get(handle_traceroute_sessions))
+        .route("/api/positions", get(handle_positions))
+        .route("/api/queue", get(handle_queue))
+        .route("/api/events", get(handle_sse))
+        .route("/healthz", get(handle_healthz));
+
+    // Serve static files from web/dist/ if the directory exists (prod mode)
+    if std::path::Path::new("web/dist/index.html").exists() {
+        let serve_dir = ServeDir::new("web/dist").fallback(ServeFile::new("web/dist/index.html"));
+        api_routes
+            .fallback_service(serve_dir)
+            .layer(CorsLayer::permissive())
+            .with_state(state)
+    } else {
+        api_routes.layer(CorsLayer::permissive()).with_state(state)
     }
 }
 
@@ -155,7 +179,23 @@ async fn handle_overview(
             log::error!("Dashboard overview error: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    to_json(overview)
+    to_json(OverviewResponse {
+        overview,
+        link: state.link_state.snapshot(),
+    })
+}
+
+/// 200 while the read link received bytes recently, 503 otherwise, so a container
+/// health check restarts a bot whose link is silently dead.
+async fn handle_healthz(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let link = state.link_state.snapshot();
+    let ok = link.healthy();
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(HealthResponse { ok, link }))
 }
 
 async fn handle_nodes(
@@ -335,4 +375,83 @@ async fn handle_sse(
             .interval(std::time::Duration::from_secs(30))
             .text("ping"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::test_config_for_dashboard;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicI64, AtomicU32};
+
+    async fn serve(link_state: Arc<LinkState>) -> String {
+        let (sse_tx, _) = tokio::sync::broadcast::channel(4);
+        let state = AppState {
+            db: Arc::new(Db::open(Path::new(":memory:")).unwrap()),
+            config: Arc::new(test_config_for_dashboard()),
+            queue_depth: Arc::new(AtomicUsize::new(0)),
+            local_node_id: Arc::new(AtomicU32::new(0)),
+            sse_tx,
+            link_state,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn get_json(url: String) -> (u16, serde_json::Value) {
+        let resp = reqwest::get(url).await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap())
+    }
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    #[tokio::test]
+    async fn healthz_is_503_until_the_link_has_received_bytes() {
+        let base = serve(Arc::new(LinkState::new())).await;
+        let (status, body) = get_json(format!("{base}/healthz")).await;
+        assert_eq!(status, 503);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["connected"], false);
+    }
+
+    #[tokio::test]
+    async fn healthz_is_200_with_a_fresh_rx_and_503_when_stale() {
+        let link_state = Arc::new(LinkState::new());
+        let rx = Arc::new(AtomicI64::new(now() - 10));
+        link_state.on_connected(rx.clone());
+        let base = serve(link_state).await;
+
+        let (status, body) = get_json(format!("{base}/healthz")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["connected"], true);
+
+        rx.store(now() - 181, std::sync::atomic::Ordering::Relaxed);
+        let (status, body) = get_json(format!("{base}/healthz")).await;
+        assert_eq!(status, 503);
+        assert_eq!(body["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn overview_carries_link_state_next_to_the_counts() {
+        let link_state = Arc::new(LinkState::new());
+        link_state.on_connected(Arc::new(AtomicI64::new(now())));
+        link_state.record_send(Err("write link closed"));
+        let base = serve(link_state).await;
+
+        let (status, body) = get_json(format!("{base}/api/overview")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["node_count"], 0);
+        assert_eq!(body["link"]["connected"], true);
+        assert_eq!(body["link"]["reconnect_count"], 0);
+        assert_eq!(body["link"]["last_send_ok"], false);
+        assert_eq!(body["link"]["last_send_error"], "write link closed");
+    }
 }

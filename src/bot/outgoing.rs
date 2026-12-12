@@ -155,7 +155,10 @@ impl Bot {
                         text_packet(&msg),
                     )),
                 };
-                if let Err(e) = writer.send(to_radio).await {
+                let sent = writer.send(to_radio).await;
+                self.link_state
+                    .record_send(sent.as_ref().map(|_| ()).map_err(|e| e.reason.as_str()));
+                if let Err(e) = sent {
                     log::warn!("Queued message not sent, will retry: {}", e.reason);
                     let retry_after = e.retry_after;
                     self.outgoing.push_front(msg);
@@ -188,7 +191,10 @@ impl Bot {
                         traceroute_packet(&msg, target_node, request_id),
                     )),
                 };
-                if let Err(e) = writer.send(to_radio).await {
+                let sent = writer.send(to_radio).await;
+                self.link_state
+                    .record_send(sent.as_ref().map(|_| ()).map_err(|e| e.reason.as_str()));
+                if let Err(e) = sent {
                     log::warn!(
                         "Traceroute probe to !{:08x} not sent, will retry: {}",
                         target_node,

@@ -18,6 +18,7 @@ pub(super) fn test_config() -> Config {
             write_linger_secs: 3,
             reconnect_delay_secs: None,
             reconnect_max_delay_secs: 60,
+            read_idle_timeout_secs: 120,
         },
         bot: BotConfig {
             name: "TestBot".to_string(),

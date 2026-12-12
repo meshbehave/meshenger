@@ -150,6 +150,14 @@ pub struct ConnectionConfig {
     /// Upper bound of the exponential reconnect delay (1 s, 2 s, 4 s, ...).
     #[serde(default = "default_reconnect_max_delay")]
     pub reconnect_max_delay_secs: u64,
+    /// The read link is closed, and reconnected with backoff, after this long without any
+    /// bytes. The proxy answers each 30 s heartbeat, so silence means a dead link.
+    #[serde(default = "default_read_idle_timeout")]
+    pub read_idle_timeout_secs: u64,
+}
+
+fn default_read_idle_timeout() -> u64 {
+    120
 }
 
 fn default_reconnect_max_delay() -> u64 {
@@ -182,6 +190,10 @@ impl ConnectionConfig {
                 addr: self.address.clone(),
             },
         }
+    }
+
+    pub fn read_idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.read_idle_timeout_secs.max(1))
     }
 
     /// Cap for the reconnect delay, honoring the deprecated `reconnect_delay_secs`.

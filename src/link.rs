@@ -5,6 +5,8 @@
 //! per connection).
 
 use std::io;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use meshtastic::protobufs::{self, to_radio, FromRadio, ToRadio};
@@ -12,7 +14,7 @@ use meshtastic::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
+use tokio::time::{interval_at, sleep_until, timeout, Instant, MissedTickBehavior};
 
 const START1: u8 = 0x94;
 const START2: u8 = 0xc3;
@@ -33,6 +35,15 @@ pub struct Link {
     pub to_radio: mpsc::Sender<ToRadio>,
     pub from_radio: mpsc::Receiver<FromRadio>,
     pub opened_at: std::time::Instant,
+    /// Unix seconds of the last bytes read from the socket; set to the open time at first.
+    pub last_rx: Arc<AtomicI64>,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,13 +54,20 @@ pub enum Handshake {
     None,
 }
 
-/// Opens `addr`, performs `handshake`, and starts the socket task.
-pub async fn open(addr: &str, handshake: Handshake, heartbeat_every: Duration) -> io::Result<Link> {
+/// Opens `addr`, performs `handshake`, and starts the socket task. With `read_idle` set, the
+/// task ends the link when no bytes arrive for that long.
+pub async fn open(
+    addr: &str,
+    handshake: Handshake,
+    heartbeat_every: Duration,
+    read_idle: Option<Duration>,
+) -> io::Result<Link> {
     let stream = connect(addr).await?;
     start(
         stream,
         handshake,
         heartbeat_every,
+        read_idle,
         HeartbeatNonce::new(),
         FROM_RADIO_CAPACITY,
     )
@@ -73,6 +91,7 @@ async fn start(
     mut stream: TcpStream,
     handshake: Handshake,
     heartbeat_every: Duration,
+    read_idle: Option<Duration>,
     nonce: HeartbeatNonce,
     from_capacity: usize,
 ) -> io::Result<Link> {
@@ -87,11 +106,21 @@ async fn start(
 
     let (to_tx, to_rx) = mpsc::channel(TO_RADIO_CAPACITY);
     let (from_tx, from_rx) = mpsc::channel(from_capacity);
-    tokio::spawn(run(stream, to_rx, from_tx, heartbeat_every, nonce));
+    let last_rx = Arc::new(AtomicI64::new(unix_now()));
+    tokio::spawn(run(
+        stream,
+        to_rx,
+        from_tx,
+        heartbeat_every,
+        read_idle,
+        Arc::clone(&last_rx),
+        nonce,
+    ));
     Ok(Link {
         to_radio: to_tx,
         from_radio: from_rx,
         opened_at: std::time::Instant::now(),
+        last_rx,
     })
 }
 
@@ -100,6 +129,8 @@ async fn run(
     mut to_rx: mpsc::Receiver<ToRadio>,
     from_tx: mpsc::Sender<FromRadio>,
     heartbeat_every: Duration,
+    read_idle: Option<Duration>,
+    last_rx: Arc<AtomicI64>,
     mut nonce: HeartbeatNonce,
 ) {
     let (mut rd, mut wr) = stream.into_split();
@@ -108,15 +139,20 @@ async fn run(
     let mut tick = interval_at(Instant::now() + heartbeat_every, heartbeat_every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut writes_open = true;
+    // Without a limit the deadline is parked far away and the branch below never fires.
+    let idle_for = read_idle.unwrap_or(Duration::from_secs(60 * 60 * 24 * 365));
+    let mut idle_deadline = Instant::now() + idle_for;
 
     loop {
         tokio::select! {
             read = rd.read(&mut buf) => {
                 let n = match read {
-                    Ok(0) => { log::debug!("link: peer closed"); return; }
+                    Ok(0) => { log::info!("link: peer closed"); return; }
                     Ok(n) => n,
-                    Err(e) => { log::debug!("link: read error: {e}"); return; }
+                    Err(e) => { log::info!("link: read error: {e}"); return; }
                 };
+                last_rx.store(unix_now(), Ordering::Relaxed);
+                idle_deadline = Instant::now() + idle_for;
                 for frame in deframer.push(&buf[..n]) {
                     match FromRadio::decode(frame.as_slice()) {
                         Ok(msg) => match from_tx.try_send(msg) {
@@ -130,6 +166,10 @@ async fn run(
                         Err(e) => log::debug!("link: skipping undecodable frame ({} bytes): {e}", frame.len()),
                     }
                 }
+            }
+            _ = sleep_until(idle_deadline), if read_idle.is_some() => {
+                log::warn!("link: no bytes received for {}s, closing link", idle_for.as_secs());
+                return;
             }
             msg = to_rx.recv(), if writes_open => match msg {
                 Some(msg) => {
@@ -413,9 +453,14 @@ mod tests {
             (got, more)
         });
 
-        let mut link = open(&addr, Handshake::WantConfig(42), Duration::from_secs(30))
-            .await
-            .unwrap();
+        let mut link = open(
+            &addr,
+            Handshake::WantConfig(42),
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
         let nums: Vec<u32> = {
             let mut v = Vec::new();
             for _ in 0..2 {
@@ -457,7 +502,7 @@ mod tests {
             s.write_all(&my_info_frame(9)).await.unwrap();
             read_to_radio(&mut s, Duration::from_millis(300)).await.0
         });
-        let mut link = open(&addr, Handshake::None, Duration::from_secs(30))
+        let mut link = open(&addr, Handshake::None, Duration::from_secs(30), None)
             .await
             .unwrap();
         match link.from_radio.recv().await.unwrap().payload_variant {
@@ -470,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn heartbeats_use_counting_nonces() {
         let (l, addr) = listener().await;
-        let _link = open(&addr, Handshake::None, FAST).await.unwrap();
+        let _link = open(&addr, Handshake::None, FAST, None).await.unwrap();
         let (mut s, _) = l.accept().await.unwrap();
         let (got, _) = read_to_radio(&mut s, Duration::from_millis(550)).await;
         let nonces: Vec<u32> = got
@@ -487,7 +532,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_link_closes_the_socket_and_stops_all_traffic() {
         let (l, addr) = listener().await;
-        let link = open(&addr, Handshake::None, FAST).await.unwrap();
+        let link = open(&addr, Handshake::None, FAST, None).await.unwrap();
         let (mut s, _) = l.accept().await.unwrap();
         let (before, closed) = read_to_radio(&mut s, Duration::from_millis(250)).await;
         assert!(
@@ -511,6 +556,7 @@ mod tests {
             stream,
             Handshake::None,
             Duration::from_secs(30),
+            None,
             HeartbeatNonce::new(),
             2,
         )
@@ -528,7 +574,7 @@ mod tests {
     #[tokio::test]
     async fn queued_writes_are_flushed_when_the_link_is_dropped() {
         let (l, addr) = listener().await;
-        let link = open(&addr, Handshake::None, Duration::from_secs(30))
+        let link = open(&addr, Handshake::None, Duration::from_secs(30), None)
             .await
             .unwrap();
         let (mut s, _) = l.accept().await.unwrap();
@@ -548,6 +594,47 @@ mod tests {
     async fn open_fails_fast_when_nothing_listens() {
         let (l, addr) = listener().await;
         drop(l);
-        assert!(open(&addr, Handshake::None, FAST).await.is_err());
+        assert!(open(&addr, Handshake::None, FAST, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_silent_peer_ends_the_link_after_the_idle_timeout() {
+        let (l, addr) = listener().await;
+        let mut link = open(
+            &addr,
+            Handshake::None,
+            Duration::from_secs(30),
+            Some(Duration::from_millis(150)),
+        )
+        .await
+        .unwrap();
+        let (_s, _) = l.accept().await.unwrap();
+        let started = Instant::now();
+        assert!(timeout(Duration::from_secs(3), link.from_radio.recv())
+            .await
+            .expect("link must end by itself")
+            .is_none());
+        assert!(started.elapsed() >= Duration::from_millis(140));
+    }
+
+    #[tokio::test]
+    async fn received_bytes_keep_the_link_and_stamp_last_rx() {
+        let (l, addr) = listener().await;
+        let mut link = open(
+            &addr,
+            Handshake::None,
+            Duration::from_secs(30),
+            Some(Duration::from_millis(300)),
+        )
+        .await
+        .unwrap();
+        link.last_rx.store(0, Ordering::Relaxed);
+        let (mut s, _) = l.accept().await.unwrap();
+        for num in 1..=4 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            s.write_all(&my_info_frame(num)).await.unwrap();
+            assert!(link.from_radio.recv().await.is_some());
+        }
+        assert!(link.last_rx.load(Ordering::Relaxed) > 0);
     }
 }

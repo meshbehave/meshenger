@@ -5,6 +5,11 @@ address = "192.168.2.17:4403"
 # reconnect_max_delay_secs = 60
 # reconnect_delay_secs is deprecated: if set it replaces reconnect_max_delay_secs.
 #
+# The read link is closed, and reconnected with the backoff above, after this many seconds
+# without any bytes. phoneapi-proxy answers each 30 s heartbeat, so silence means a dead link.
+# GET /healthz on the dashboard returns 503 once nothing was received for 180 s.
+# read_idle_timeout_secs = 120
+#
 # Split topology, for a node behind phoneapi-proxy (read-only port 4404, one read-write seat on
 # 4403). With read_address set, a long-lived link on read_address does all the reading and
 # `address` is opened only to send, then closed after write_linger_secs with nothing queued.

@@ -5,6 +5,7 @@ mod config;
 mod dashboard;
 mod db;
 mod link;
+mod link_state;
 mod message;
 mod module;
 mod modules;
@@ -157,6 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             bot.queue_depth(),
             bot.local_node_id(),
             sse_tx.clone(),
+            bot.link_state(),
         );
         tokio::spawn(async move {
             if let Err(e) = dashboard.run().await {

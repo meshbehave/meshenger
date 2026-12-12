@@ -134,7 +134,7 @@ impl WriteSide {
         for attempt in 0..2 {
             let reused = self.link.is_some();
             if self.link.is_none() {
-                match link::open(&self.addr, Handshake::None, link::HEARTBEAT_EVERY).await {
+                match link::open(&self.addr, Handshake::None, link::HEARTBEAT_EVERY, None).await {
                     Ok(l) => {
                         log::debug!("Write link to {} open", self.addr);
                         self.link = Some(l);

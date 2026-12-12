@@ -130,8 +130,10 @@ impl Bot {
                     let Link {
                         to_radio,
                         mut from_radio,
+                        last_rx,
                         ..
                     } = link;
+                    self.link_state.on_connected(last_rx);
                     let mut shared;
                     let writer = match split_writer.as_mut() {
                         Some(writer) => writer,
@@ -144,6 +146,11 @@ impl Bot {
                         Ok(()) => log::warn!("Connection closed cleanly"),
                         Err(e) => log::error!("Connection error: {}", e),
                     }
+                    self.link_state.on_disconnected();
+                    log::info!(
+                        "Read link closed after {:.0}s",
+                        opened_at.elapsed().as_secs_f64()
+                    );
                     backoff.on_connected_for(opened_at.elapsed());
                 }
                 Err(e) => log::error!("Connection error: {}", e),
@@ -186,8 +193,13 @@ impl Bot {
     ) -> Result<(Link, u32), Box<dyn std::error::Error + Send + Sync>> {
         log::info!("Connecting to meshtastic node at {}...", address);
         let config_id: u32 = generate_rand_id();
-        let mut link =
-            link::open(address, Handshake::WantConfig(config_id), HEARTBEAT_EVERY).await?;
+        let mut link = link::open(
+            address,
+            Handshake::WantConfig(config_id),
+            HEARTBEAT_EVERY,
+            Some(self.config.connection.read_idle_timeout()),
+        )
+        .await?;
         log::info!("Connected and configured (config_id={})", config_id);
 
         let my_node_id = self.wait_for_my_node_id(&mut link.from_radio).await?;

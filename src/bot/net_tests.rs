@@ -515,3 +515,45 @@ async fn split_read_drop_reconnects_while_a_pending_write_still_goes_out() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_node_that_goes_silent_after_the_handshake_is_dropped_and_reconnected() {
+    let node = FakeNode::start().await;
+    let addr = node.addr.clone();
+    // The fake node answers the handshake and then says nothing, like a wedged link.
+    let bot = start_bot(lab_config(|c| {
+        c.connection.address = addr;
+        c.connection.read_idle_timeout_secs = 1;
+    }));
+
+    wait_until("first connect", Duration::from_secs(5), || {
+        bot.link_state().snapshot().connected
+    })
+    .await;
+    let first_connected = Instant::now();
+
+    wait_until(
+        "reconnect after idle timeout",
+        Duration::from_secs(10),
+        || node.accepted.load(Ordering::SeqCst) >= 2 && node.want_configs().len() >= 2,
+    )
+    .await;
+    assert!(
+        first_connected.elapsed() >= Duration::from_millis(900),
+        "link must not be dropped before the idle timeout"
+    );
+    assert!(
+        node.closed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(conn, _)| *conn == 0),
+        "the silent connection must be closed by the bot"
+    );
+    wait_until(
+        "link state sees the reconnect",
+        Duration::from_secs(5),
+        || bot.link_state().snapshot().reconnect_count >= 1,
+    )
+    .await;
+}
