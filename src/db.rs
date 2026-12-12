@@ -278,6 +278,15 @@ impl Db {
                 )",
                 [],
             )?;
+            // last_seen was frozen by the same bug; repair it before any welcome decision
+            // reads it.
+            conn.execute(
+                "UPDATE nodes SET last_seen = MAX(last_seen, COALESCE((
+                    SELECT MAX(p.timestamp) FROM packets p
+                    WHERE p.from_node = nodes.node_id AND p.direction = 'in'
+                ), 0))",
+                [],
+            )?;
         }
 
         conn.execute_batch(
@@ -2337,6 +2346,9 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(last_rf_seen_of(&db, 1), Some(150));
         assert_eq!(last_rf_seen_of(&db, 2), None);
+        // Any inbound packet, MQTT included, proves the node is active.
+        assert_eq!(db.node_last_seen(1).unwrap(), Some(200));
+        assert_eq!(db.node_last_seen(2).unwrap(), Some(20));
         // Reopening is idempotent.
         drop(db);
         let db = Db::open(&path).unwrap();
