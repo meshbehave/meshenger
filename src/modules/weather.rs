@@ -1,22 +1,147 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 
 use crate::db::Db;
 use crate::message::{CommandScope, Destination, MessageContext, Response};
 use crate::module::Module;
 
+const API_URL: &str = "https://api.open-meteo.com/v1/forecast";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Copy)]
+struct Forecast {
+    temp: f64,
+    humidity: f64,
+    weather_code: u64,
+    wind: f64,
+}
+
 pub struct WeatherModule {
     latitude: f64,
     longitude: f64,
     units: String,
+    /// Shared so connections are reused, and so a stalled API cannot block the event loop
+    /// longer than the request timeout.
+    client: reqwest::Client,
+    api_url: String,
+    cache_ttl: Duration,
+    /// Successful forecasts by location rounded to ~1 km.
+    cache: Mutex<HashMap<(i64, i64), (Instant, Forecast)>>,
 }
 
 impl WeatherModule {
     pub fn new(latitude: f64, longitude: f64, units: String) -> Self {
+        Self::with_settings(
+            latitude,
+            longitude,
+            units,
+            API_URL.to_string(),
+            CONNECT_TIMEOUT,
+            REQUEST_TIMEOUT,
+            CACHE_TTL,
+        )
+    }
+
+    fn with_settings(
+        latitude: f64,
+        longitude: f64,
+        units: String,
+        api_url: String,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+        cache_ttl: Duration,
+    ) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .build()
+            .expect("weather HTTP client");
         Self {
             latitude,
             longitude,
             units,
+            client,
+            api_url,
+            cache_ttl,
+            cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn cache_key(lat: f64, lon: f64) -> (i64, i64) {
+        ((lat * 100.0).round() as i64, (lon * 100.0).round() as i64)
+    }
+
+    fn cached(&self, key: (i64, i64)) -> Option<Forecast> {
+        let cache = self.cache.lock().unwrap();
+        match cache.get(&key) {
+            Some((at, forecast)) if at.elapsed() < self.cache_ttl => Some(*forecast),
+            _ => None,
+        }
+    }
+
+    fn store(&self, key: (i64, i64), forecast: Forecast) {
+        let mut cache = self.cache.lock().unwrap();
+        let ttl = self.cache_ttl;
+        cache.retain(|_, (at, _)| at.elapsed() < ttl);
+        cache.insert(key, (Instant::now(), forecast));
+    }
+
+    /// Fetches a forecast. The error is the text to send back to the user.
+    async fn fetch(&self, lat: f64, lon: f64) -> Result<Forecast, String> {
+        let url = format!(
+            "{}?latitude={}&longitude={}\
+             &current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m\
+             &temperature_unit={}&wind_speed_unit={}",
+            self.api_url,
+            lat,
+            lon,
+            self.temperature_unit(),
+            self.wind_unit(),
+        );
+
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            log::error!("Weather API request failed: {}", e);
+            if e.is_timeout() {
+                "Weather unavailable (timeout)".to_string()
+            } else {
+                "Weather unavailable (request failed)".to_string()
+            }
+        })?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            log::error!("Weather API returned HTTP {}", status);
+            return Err(format!("Weather unavailable (HTTP {})", status.as_u16()));
+        }
+
+        let json: serde_json::Value = resp.json().await.map_err(|e| {
+            log::error!("Weather API response unreadable: {}", e);
+            if e.is_timeout() {
+                "Weather unavailable (timeout)".to_string()
+            } else {
+                "Weather unavailable (bad API response)".to_string()
+            }
+        })?;
+
+        let current = match json.get("current") {
+            Some(c) if c.is_object() => c,
+            _ => {
+                log::error!("Weather API response missing 'current' object: {}", json);
+                return Err("Weather unavailable (bad API response)".to_string());
+            }
+        };
+
+        Ok(Forecast {
+            temp: current["temperature_2m"].as_f64().unwrap_or(0.0),
+            humidity: current["relative_humidity_2m"].as_f64().unwrap_or(0.0),
+            weather_code: current["weather_code"].as_u64().unwrap_or(0),
+            wind: current["wind_speed_10m"].as_f64().unwrap_or(0.0),
+        })
     }
 
     fn temperature_unit(&self) -> &str {
@@ -140,51 +265,30 @@ impl Module for WeatherModule {
             None => (self.latitude, self.longitude, ""),
         };
 
-        let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
-             &current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m\
-             &temperature_unit={}&wind_speed_unit={}",
-            lat,
-            lon,
-            self.temperature_unit(),
-            self.wind_unit(),
-        );
-
-        let resp = reqwest::get(&url).await.map_err(|e| {
-            log::error!("Weather API request failed: {}", e);
-            e
-        })?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            log::error!("Weather API returned HTTP {}", status);
-            return Ok(Some(vec![Response {
-                text: format!("Weather unavailable (HTTP {})", status.as_u16()),
-                destination: Destination::Sender,
-                channel: ctx.channel,
-                reply_id: None,
-            }]));
-        }
-
-        let json: serde_json::Value = resp.json().await?;
-
-        let current = match json.get("current") {
-            Some(c) if c.is_object() => c,
-            _ => {
-                log::error!("Weather API response missing 'current' object: {}", json);
-                return Ok(Some(vec![Response {
-                    text: "Weather unavailable (bad API response)".to_string(),
-                    destination: Destination::Sender,
-                    channel: ctx.channel,
-                    reply_id: None,
-                }]));
-            }
+        let key = Self::cache_key(lat, lon);
+        let forecast = match self.cached(key) {
+            Some(forecast) => forecast,
+            None => match self.fetch(lat, lon).await {
+                Ok(forecast) => {
+                    self.store(key, forecast);
+                    forecast
+                }
+                Err(text) => {
+                    return Ok(Some(vec![Response {
+                        text,
+                        destination: Destination::Sender,
+                        channel: ctx.channel,
+                        reply_id: None,
+                    }]));
+                }
+            },
         };
-
-        let temp = current["temperature_2m"].as_f64().unwrap_or(0.0);
-        let humidity = current["relative_humidity_2m"].as_f64().unwrap_or(0.0);
-        let weather_code = current["weather_code"].as_u64().unwrap_or(0);
-        let wind = current["wind_speed_10m"].as_f64().unwrap_or(0.0);
+        let Forecast {
+            temp,
+            humidity,
+            weather_code,
+            wind,
+        } = forecast;
 
         let conditions = wmo_code_to_description(weather_code);
         let temp_secondary = self.secondary_temp_value(temp);
@@ -267,5 +371,121 @@ mod tests {
         assert_eq!(module.name(), "weather");
         assert_eq!(module.commands(), &["weather"]);
         assert_eq!(module.scope(), CommandScope::Both);
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const BODY: &str = r#"{"current":{"temperature_2m":20.0,"relative_humidity_2m":55.0,"weather_code":2,"wind_speed_10m":10.0}}"#;
+
+    /// Minimal HTTP server. `respond` false accepts connections and never answers.
+    async fn fake_api(respond: bool) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/forecast", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    if respond {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            BODY.len(),
+                            BODY
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+        (url, hits)
+    }
+
+    fn module(url: String, request_timeout: Duration, ttl: Duration) -> WeatherModule {
+        WeatherModule::with_settings(
+            25.0,
+            121.0,
+            "metric".to_string(),
+            url,
+            Duration::from_millis(500),
+            request_timeout,
+            ttl,
+        )
+    }
+
+    fn ctx() -> MessageContext {
+        MessageContext {
+            sender_id: 1,
+            sender_name: "n".to_string(),
+            channel: 0,
+            is_dm: true,
+            rssi: 0,
+            snr: 0.0,
+            hop_count: 0,
+            hop_start: 0,
+            hop_limit: 0,
+            via_mqtt: false,
+            packet_id: 0,
+        }
+    }
+
+    async fn ask(m: &WeatherModule) -> String {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let out = m.handle_command("weather", "", &ctx(), &db).await.unwrap();
+        out.unwrap().remove(0).text
+    }
+
+    #[tokio::test]
+    async fn a_stalled_api_times_out_with_the_unavailable_wording() {
+        let (url, _) = fake_api(false).await;
+        let m = module(url, Duration::from_millis(200), CACHE_TTL);
+        let started = Instant::now();
+        assert_eq!(ask(&m).await, "Weather unavailable (timeout)");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // A failure is not cached.
+        assert!(m.cached(WeatherModule::cache_key(25.0, 121.0)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_successful_forecast_is_cached_for_the_ttl() {
+        let (url, hits) = fake_api(true).await;
+        let m = module(url, Duration::from_secs(2), CACHE_TTL);
+        let first = ask(&m).await;
+        assert!(first.contains("20°C"), "{first}");
+        assert!(first.contains("Partly cloudy"), "{first}");
+        assert_eq!(ask(&m).await, first);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_forecast_is_fetched_again() {
+        let (url, hits) = fake_api(true).await;
+        let m = module(url, Duration::from_secs(2), Duration::ZERO);
+        ask(&m).await;
+        ask(&m).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn nearby_positions_share_a_cache_entry() {
+        assert_eq!(
+            WeatherModule::cache_key(25.0301, 121.5602),
+            WeatherModule::cache_key(25.0333, 121.5649)
+        );
+        assert_ne!(
+            WeatherModule::cache_key(25.03, 121.56),
+            WeatherModule::cache_key(25.05, 121.56)
+        );
     }
 }
