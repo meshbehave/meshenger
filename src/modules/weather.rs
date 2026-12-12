@@ -105,8 +105,10 @@ impl WeatherModule {
         );
 
         let resp = self.client.get(&url).send().await.map_err(|e| {
-            log::error!("Weather API request failed: {}", e);
-            if e.is_timeout() {
+            // The error's Display embeds the URL, which carries the node's coordinates.
+            let timed_out = e.is_timeout();
+            log::error!("Weather API request failed: {}", e.without_url());
+            if timed_out {
                 "Weather unavailable (timeout)".to_string()
             } else {
                 "Weather unavailable (request failed)".to_string()
@@ -120,8 +122,9 @@ impl WeatherModule {
         }
 
         let json: serde_json::Value = resp.json().await.map_err(|e| {
-            log::error!("Weather API response unreadable: {}", e);
-            if e.is_timeout() {
+            let timed_out = e.is_timeout();
+            log::error!("Weather API response unreadable: {}", e.without_url());
+            if timed_out {
                 "Weather unavailable (timeout)".to_string()
             } else {
                 "Weather unavailable (bad API response)".to_string()
