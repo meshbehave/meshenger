@@ -468,7 +468,7 @@ mesh_channel = 0
 
 ```toml
 [connection]
-address = "192.168.2.17:4403"    # TCP address of meshtastic node (write address in split mode)
+address = "meshtastic.local:4403"    # TCP address of meshtastic node (write address in split mode)
 # read_address = "meshtastic.local:4404"  # Set to use the split topology (read link + on-demand write link)
 # write_linger_secs = 3         # Split: close the write link this long after the queue empties
 # reconnect_max_delay_secs = 60 # Reconnect backoff cap (1 s, 2 s, 4 s, ... with +/-20% jitter)

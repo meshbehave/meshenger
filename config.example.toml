@@ -1,5 +1,5 @@
 [connection]
-address = "192.168.2.17:4403"
+address = "meshtastic.local:4403"
 # Reconnect delay grows 1 s, 2 s, 4 s, ... up to this cap, with +/-20% jitter, like the official
 # Meshtastic SDK. It resets after a connection stayed up 30 s.
 # reconnect_max_delay_secs = 60

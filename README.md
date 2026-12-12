@@ -99,7 +99,7 @@ Everything lives in `config.toml`. See [`config.example.toml`](config.example.to
 
 ```toml
 [connection]
-address = "192.168.2.17:4403"    # Your Meshtastic node's TCP address
+address = "meshtastic.local:4403"    # Your Meshtastic node's TCP address
 # read_address = "meshtastic.local:4404"  # Optional: read on this address, open `address` only to send
                                  # (for a node behind phoneapi-proxy; see config.example.toml)
 

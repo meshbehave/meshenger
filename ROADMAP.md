@@ -46,6 +46,6 @@ Last updated: 2026-02-15
 ## Quick lint check
 
 ```bash
-cd /home/eanu/dev/meshenger
+cd meshenger
 cargo clippy --all-targets --all-features -- -D warnings
 ```
