@@ -107,8 +107,9 @@ impl Module for WelcomeModule {
                     false
                 };
 
-                // Update node in DB before deciding on message
-                db.upsert_node(*node_id, short_name, long_name, false)?;
+                // The row must exist for mark_welcomed. Timestamps and the RF/MQTT flags
+                // belong to whoever observed the node, so they are left alone here.
+                db.ensure_node(*node_id, short_name, long_name)?;
 
                 let text = if is_new {
                     log::info!("New node discovered: {} ({})", display_name, node_id);

@@ -12,6 +12,7 @@ mod command_handler;
 mod dashboard_notifier;
 mod events;
 mod incoming;
+mod live_discovery;
 mod outgoing;
 mod rate_limit;
 mod replay;
@@ -27,6 +28,7 @@ mod tests;
 
 use bridge_state::BridgeState;
 use dashboard_notifier::DashboardNotifier;
+use live_discovery::LiveDiscovery;
 use outgoing::{OutgoingKind, OutgoingMeshMessage, OutgoingQueue};
 use rate_limit::RateLimiter;
 use startup_state::StartupState;
@@ -47,6 +49,8 @@ pub struct Bot {
     notifier: DashboardNotifier,
     /// Last traceroute probe send time per target node
     traceroute: TracerouteState,
+    /// Limits NodeDiscovered dispatches triggered by live traffic
+    live_discovery: LiveDiscovery,
     /// Node ID of the connected local node (0 until MyInfo is received)
     local_node_id: Arc<AtomicU32>,
 }
@@ -67,6 +71,7 @@ impl Bot {
             outgoing: OutgoingQueue::new(),
             notifier: DashboardNotifier::new(),
             traceroute: TracerouteState::new(),
+            live_discovery: LiveDiscovery::new(),
             local_node_id: Arc::new(AtomicU32::new(0)),
         }
     }

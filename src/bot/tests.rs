@@ -557,3 +557,274 @@ mod replay_guard {
         assert!(last_seen(&bot) > i64::from(HEARD));
     }
 }
+
+mod live_nodes {
+    use super::*;
+    use chrono::Utc;
+    use meshtastic::protobufs::{self, mesh_packet, MeshPacket, PortNum};
+    use meshtastic::Message as _;
+
+    const NODE: u32 = 0x1234_5678;
+    const DAY: i64 = 24 * 3600;
+
+    fn bot_with_welcome(grace_secs: u64) -> Bot {
+        let mut config = test_config();
+        config.bot.startup_grace_secs = grace_secs;
+        config.welcome.message = "Welcome, {name}!".to_string();
+        config.welcome.welcome_back_message = "Back, {name}!".to_string();
+        config.modules.insert(
+            "welcome".to_string(),
+            ModuleConfig {
+                enabled: true,
+                scope: "dm".to_string(),
+            },
+        );
+        let registry = crate::modules::build_registry(&config);
+        Bot::new(
+            Arc::new(config),
+            Arc::new(Db::open(Path::new(":memory:")).unwrap()),
+            registry,
+        )
+    }
+
+    fn packet(portnum: PortNum, payload: Vec<u8>, id: u32) -> MeshPacket {
+        MeshPacket {
+            from: NODE,
+            to: u32::MAX,
+            id,
+            rx_rssi: -70,
+            payload_variant: Some(mesh_packet::PayloadVariant::Decoded(protobufs::Data {
+                portnum: portnum as i32,
+                payload,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn telemetry(id: u32) -> MeshPacket {
+        packet(PortNum::TelemetryApp, vec![], id)
+    }
+
+    fn nodeinfo(short: &str, long: &str, id: u32) -> MeshPacket {
+        let user = protobufs::User {
+            short_name: short.into(),
+            long_name: long.into(),
+            ..Default::default()
+        };
+        packet(PortNum::NodeinfoApp, user.encode_to_vec(), id)
+    }
+
+    fn texts(bot: &Bot) -> Vec<String> {
+        bot.outgoing
+            .snapshot()
+            .into_iter()
+            .map(|m| m.text)
+            .collect()
+    }
+
+    fn last_seen(bot: &Bot) -> i64 {
+        bot.db.node_last_seen(NODE).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn telemetry_after_connect_refreshes_last_seen_and_survives_purge() {
+        let bot = bot_with_welcome(0);
+        let now = Utc::now().timestamp();
+        bot.db
+            .record_node_heard(NODE, "ALC", "Alice", false, Some(now - 6 * DAY))
+            .unwrap();
+
+        assert!(bot.handle_mesh_packet(1, &telemetry(1)).await);
+        assert!(last_seen(&bot) >= now);
+
+        let purged = bot.db.purge_nodes_not_seen_within(7 * DAY as u64).unwrap();
+        assert_eq!(purged, 0);
+        assert!(!bot.db.is_node_new(NODE).unwrap());
+    }
+
+    #[tokio::test]
+    async fn unknown_node_heard_by_telemetry_appears_as_local_stub() {
+        let bot = bot_with_welcome(0);
+        assert!(bot.handle_mesh_packet(1, &telemetry(1)).await);
+        assert_eq!(
+            bot.db.node_names(NODE).unwrap(),
+            (String::new(), String::new())
+        );
+        let nodes = bot
+            .db
+            .dashboard_nodes(0, crate::db::MqttFilter::LocalOnly)
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].last_rf_seen.is_some());
+    }
+
+    #[tokio::test]
+    async fn stub_row_then_nodeinfo_fills_names() {
+        let bot = bot_with_welcome(0);
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        bot.handle_mesh_packet(1, &nodeinfo("ALC", "Alice", 2))
+            .await;
+        assert_eq!(
+            bot.db.node_names(NODE).unwrap(),
+            ("ALC".to_string(), "Alice".to_string())
+        );
+
+        // Empty names never blank out stored ones.
+        bot.handle_mesh_packet(1, &nodeinfo("", "", 3)).await;
+        assert_eq!(
+            bot.db.node_names(NODE).unwrap(),
+            ("ALC".to_string(), "Alice".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn new_node_is_welcomed_once_with_the_best_known_name() {
+        let bot = bot_with_welcome(0);
+        bot.handle_mesh_packet(1, &nodeinfo("ALC", "Alice", 1))
+            .await;
+        bot.handle_mesh_packet(1, &telemetry(2)).await;
+        bot.handle_mesh_packet(1, &nodeinfo("ALC", "Alice", 3))
+            .await;
+        assert_eq!(texts(&bot), vec!["Welcome, Alice!".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn new_node_first_heard_by_telemetry_is_welcomed_once() {
+        let bot = bot_with_welcome(0);
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        bot.handle_mesh_packet(1, &telemetry(2)).await;
+        bot.handle_mesh_packet(1, &nodeinfo("ALC", "Alice", 3))
+            .await;
+        assert_eq!(texts(&bot), vec!["Welcome, friend!".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn returning_node_gets_welcome_back_exactly_once() {
+        let bot = bot_with_welcome(0);
+        let now = Utc::now().timestamp();
+        bot.db
+            .record_node_heard(NODE, "ALC", "Alice", false, Some(now - 100 * 3600))
+            .unwrap();
+
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        bot.handle_mesh_packet(1, &telemetry(2)).await;
+        bot.handle_mesh_packet(1, &nodeinfo("ALC", "Alice", 3))
+            .await;
+        assert_eq!(texts(&bot), vec!["Back, Alice!".to_string()]);
+        assert!(last_seen(&bot) >= now);
+    }
+
+    #[tokio::test]
+    async fn recently_seen_node_is_not_welcomed() {
+        let bot = bot_with_welcome(0);
+        let now = Utc::now().timestamp();
+        bot.db
+            .record_node_heard(NODE, "ALC", "Alice", false, Some(now - 3600))
+            .unwrap();
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        assert!(texts(&bot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn grace_period_defers_live_welcome_and_leaves_row_untouched() {
+        let bot = bot_with_welcome(30);
+        bot.startup_state.mark_connected_and_reset();
+
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        bot.handle_mesh_packet(1, &telemetry(2)).await;
+        assert!(bot.db.is_node_new(NODE).unwrap());
+        assert!(texts(&bot).is_empty());
+
+        bot.dispatch_deferred_events(1).await;
+        assert_eq!(texts(&bot), vec!["Welcome, friend!".to_string()]);
+        assert!(!bot.db.is_node_new(NODE).unwrap());
+    }
+
+    #[tokio::test]
+    async fn own_node_and_node_zero_are_not_recorded() {
+        let bot = bot_with_welcome(0);
+        let mut own = telemetry(1);
+        own.from = 7;
+        let mut zero = telemetry(2);
+        zero.from = 0;
+        bot.handle_mesh_packet(7, &own).await;
+        bot.handle_mesh_packet(7, &zero).await;
+        assert!(bot.db.is_node_new(7).unwrap());
+        assert!(bot.db.is_node_new(0).unwrap());
+    }
+
+    #[tokio::test]
+    async fn mqtt_hearing_does_not_hide_a_node_heard_by_rf() {
+        let bot = bot_with_welcome(0);
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        let mut via_mqtt = telemetry(2);
+        via_mqtt.via_mqtt = true;
+        bot.handle_mesh_packet(1, &via_mqtt).await;
+
+        let nodes = bot
+            .db
+            .dashboard_nodes(0, crate::db::MqttFilter::LocalOnly)
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(!nodes[0].via_mqtt);
+        assert!(nodes[0].last_rf_seen.is_some());
+    }
+
+    #[tokio::test]
+    async fn node_heard_only_via_mqtt_is_mqtt_and_not_probed() {
+        let bot = bot_with_welcome(0);
+        let mut via_mqtt = telemetry(1);
+        via_mqtt.via_mqtt = true;
+        bot.handle_mesh_packet(1, &via_mqtt).await;
+        let nodes = bot
+            .db
+            .dashboard_nodes(0, crate::db::MqttFilter::MqttOnly)
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(bot
+            .db
+            .recent_rf_nodes_missing_hops(3600, Some(1), 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn undecoded_packet_refreshes_known_node_only() {
+        let bot = bot_with_welcome(0);
+        let now = Utc::now().timestamp();
+        bot.db
+            .record_node_heard(NODE, "ALC", "Alice", false, Some(now - 3600))
+            .unwrap();
+        let encrypted = |from| MeshPacket {
+            from,
+            to: u32::MAX,
+            id: 5,
+            payload_variant: Some(mesh_packet::PayloadVariant::Encrypted(vec![1, 2, 3])),
+            ..Default::default()
+        };
+        assert!(!bot.handle_mesh_packet(1, &encrypted(NODE)).await);
+        assert!(last_seen(&bot) >= now);
+        assert!(!bot.handle_mesh_packet(1, &encrypted(0xdead_beef)).await);
+        assert!(bot.db.is_node_new(0xdead_beef).unwrap());
+    }
+
+    #[tokio::test]
+    async fn undecoded_packet_does_not_erase_an_absence() {
+        let bot = bot_with_welcome(0);
+        let now = Utc::now().timestamp();
+        bot.db
+            .record_node_heard(NODE, "ALC", "Alice", false, Some(now - 100 * 3600))
+            .unwrap();
+        let encrypted = MeshPacket {
+            from: NODE,
+            to: u32::MAX,
+            id: 5,
+            payload_variant: Some(mesh_packet::PayloadVariant::Encrypted(vec![1])),
+            ..Default::default()
+        };
+        bot.handle_mesh_packet(1, &encrypted).await;
+        bot.handle_mesh_packet(1, &telemetry(6)).await;
+        assert_eq!(texts(&bot), vec!["Back, Alice!".to_string()]);
+    }
+}

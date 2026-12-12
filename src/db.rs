@@ -7,6 +7,10 @@ use std::sync::Mutex;
 #[cfg(test)]
 use crate::util::parse_node_id;
 
+/// An RF hearing newer than this keeps a node classified as local even when MQTT also
+/// carries it.
+const RF_RECENT_SECS: i64 = 24 * 3600;
+
 #[derive(Debug, Clone, Copy)]
 pub enum MqttFilter {
     All,
@@ -225,6 +229,27 @@ impl Db {
             conn.execute("ALTER TABLE packets ADD COLUMN mesh_packet_id INTEGER", [])?;
         }
 
+        let has_last_rf_seen: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = 'last_rf_seen'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_last_rf_seen == 0 {
+            conn.execute("ALTER TABLE nodes ADD COLUMN last_rf_seen INTEGER", [])?;
+            // Seed from logged packets so existing nodes stay eligible for probes
+            // right after the upgrade.
+            conn.execute(
+                "UPDATE nodes SET last_rf_seen = (
+                    SELECT p.timestamp FROM packets p
+                    WHERE p.from_node = nodes.node_id
+                      AND p.direction = 'in' AND p.via_mqtt = 0
+                    ORDER BY p.timestamp DESC, p.id DESC
+                    LIMIT 1
+                )",
+                [],
+            )?;
+        }
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS traceroute_sessions (
                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -275,6 +300,7 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn upsert_node(
         &self,
         node_id: u32,
@@ -294,6 +320,10 @@ impl Db {
     /// Upserts a node whose activity was last observed at `heard_at` (epoch seconds).
     /// `last_seen` never moves backwards, and stays untouched when `heard_at` is `None`;
     /// a brand-new node with no timestamp is stamped with the current time.
+    ///
+    /// `last_rf_seen` advances only for non-MQTT hearings that carry a timestamp. The
+    /// `via_mqtt` flag is derived from it: an RF hearing clears the flag, an MQTT hearing
+    /// sets it only when the node has no RF hearing in the last 24 h.
     pub fn record_node_heard(
         &self,
         node_id: u32,
@@ -306,23 +336,85 @@ impl Db {
         let now = Utc::now().timestamp();
         let heard_at = heard_at.map(|t| t.min(now));
         conn.execute(
-            "INSERT INTO nodes (node_id, short_name, long_name, first_seen, last_seen, via_mqtt)
-             VALUES (?1, ?2, ?3, COALESCE(?4, ?5), COALESCE(?4, ?5), ?6)
+            "INSERT INTO nodes (node_id, short_name, long_name, first_seen, last_seen, via_mqtt, last_rf_seen)
+             VALUES (?1, ?2, ?3, COALESCE(?4, ?5), COALESCE(?4, ?5), ?6,
+                     CASE WHEN ?6 = 0 THEN ?4 ELSE NULL END)
              ON CONFLICT(node_id) DO UPDATE SET
                 short_name = CASE WHEN ?2 != '' THEN ?2 ELSE short_name END,
                 long_name  = CASE WHEN ?3 != '' THEN ?3 ELSE long_name END,
                 last_seen  = CASE WHEN ?4 IS NULL THEN last_seen ELSE MAX(last_seen, ?4) END,
-                via_mqtt   = ?6",
+                last_rf_seen = CASE WHEN ?6 = 0 AND ?4 IS NOT NULL
+                                    THEN MAX(COALESCE(last_rf_seen, 0), ?4)
+                                    ELSE last_rf_seen END,
+                via_mqtt   = CASE WHEN ?6 = 0 THEN 0
+                                  WHEN last_rf_seen IS NULL OR last_rf_seen < ?5 - ?7 THEN 1
+                                  ELSE via_mqtt END",
             params![
                 node_id as i64,
                 short_name,
                 long_name,
                 heard_at,
                 now,
-                via_mqtt as i64
+                via_mqtt as i64,
+                RF_RECENT_SECS
             ],
         )?;
         Ok(())
+    }
+
+    /// Creates a row for the node if missing, and fills in non-empty names. Leaves
+    /// `last_seen`, `last_rf_seen` and `via_mqtt` of an existing row alone.
+    pub fn ensure_node(
+        &self,
+        node_id: u32,
+        short_name: &str,
+        long_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO nodes (node_id, short_name, long_name, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(node_id) DO UPDATE SET
+                short_name = CASE WHEN ?2 != '' THEN ?2 ELSE short_name END,
+                long_name  = CASE WHEN ?3 != '' THEN ?3 ELSE long_name END",
+            params![node_id as i64, short_name, long_name, now],
+        )?;
+        Ok(())
+    }
+
+    /// `last_seen` of a stored node, or `None` when the node is unknown.
+    pub fn node_last_seen(
+        &self,
+        node_id: u32,
+    ) -> Result<Option<i64>, Box<dyn std::error::Error + Send + Sync>> {
+        let conn = self.conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT last_seen FROM nodes WHERE node_id = ?1",
+            params![node_id as i64],
+            |row| row.get(0),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Stored `(short_name, long_name)` of a node, empty when unknown.
+    pub fn node_names(
+        &self,
+        node_id: u32,
+    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+        let conn = self.conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT short_name, long_name FROM nodes WHERE node_id = ?1",
+            params![node_id as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(v) => Ok(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok((String::new(), String::new())),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn is_node_new(
@@ -346,12 +438,12 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let threshold = Utc::now().timestamp() - (threshold_hours as i64 * 3600);
         let result: Result<i64, _> = conn.query_row(
-            "SELECT last_seen FROM nodes WHERE node_id = ?1",
+            "SELECT MAX(last_seen, COALESCE(last_welcomed, 0)) FROM nodes WHERE node_id = ?1",
             params![node_id as i64],
             |row| row.get(0),
         );
         match result {
-            Ok(last_seen) => Ok(last_seen < threshold),
+            Ok(last_activity) => Ok(last_activity < threshold),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
             Err(e) => Err(e.into()),
         }
@@ -462,10 +554,9 @@ impl Db {
         lon: f64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let conn = self.conn.lock().unwrap();
-        let now = Utc::now().timestamp();
         conn.execute(
-            "UPDATE nodes SET latitude = ?1, longitude = ?2, last_seen = ?3 WHERE node_id = ?4",
-            params![lat, lon, now, node_id as i64],
+            "UPDATE nodes SET latitude = ?1, longitude = ?2 WHERE node_id = ?3",
+            params![lat, lon, node_id as i64],
         )?;
         Ok(())
     }
@@ -562,8 +653,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT n.node_id
              FROM nodes n
-             WHERE n.via_mqtt = 0
-               AND n.last_seen > ?1
+             WHERE n.last_rf_seen > ?1
                AND (?2 = 0 OR n.node_id != ?2)
                AND NOT EXISTS (
                    SELECT 1
@@ -573,7 +663,7 @@ impl Db {
                      AND p.via_mqtt = 0
                      AND p.hop_count IS NOT NULL
                )
-             ORDER BY n.last_seen DESC
+             ORDER BY n.last_rf_seen DESC
              LIMIT ?3",
         )?;
         let rows = stmt
@@ -1953,17 +2043,17 @@ mod tests {
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(
-                "UPDATE nodes SET last_seen = ?1 WHERE node_id = ?2",
+                "UPDATE nodes SET last_rf_seen = ?1 WHERE node_id = ?2",
                 params![now - 30, 0xAAAAAAAAu32 as i64],
             )
             .unwrap();
             conn.execute(
-                "UPDATE nodes SET last_seen = ?1 WHERE node_id = ?2",
+                "UPDATE nodes SET last_rf_seen = ?1 WHERE node_id = ?2",
                 params![now - 10, 0xBBBBBBBBu32 as i64],
             )
             .unwrap();
             conn.execute(
-                "UPDATE nodes SET last_seen = ?1 WHERE node_id = ?2",
+                "UPDATE nodes SET last_rf_seen = ?1 WHERE node_id = ?2",
                 params![now - 20, 0xCCCCCCCCu32 as i64],
             )
             .unwrap();
@@ -2115,9 +2205,142 @@ mod tests {
         let nodes = db.dashboard_nodes(24, MqttFilter::All).unwrap();
         assert!(!nodes[0].via_mqtt);
 
+        // An RF hearing within 24 h keeps the node local when MQTT also carries it.
         db.upsert_node(0x12345678, "ABCD", "Alice", true).unwrap();
         let nodes = db.dashboard_nodes(24, MqttFilter::All).unwrap();
+        assert!(!nodes[0].via_mqtt);
+
+        db.upsert_node(0x87654321, "EFGH", "Bob", true).unwrap();
+        let nodes = db.dashboard_nodes(24, MqttFilter::MqttOnly).unwrap();
+        assert_eq!(nodes.len(), 1);
         assert!(nodes[0].via_mqtt);
+    }
+
+    fn last_rf_seen_of(db: &Db, node_id: u32) -> Option<i64> {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT last_rf_seen FROM nodes WHERE node_id = ?1",
+            params![node_id as i64],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_mqtt_hearing_after_rf_gap_marks_node_mqtt() {
+        let db = setup_db();
+        let now = Utc::now().timestamp();
+        db.record_node_heard(0xAAAAAAAA, "A", "Alice", false, Some(now - 30 * 3600))
+            .unwrap();
+        assert_eq!(last_rf_seen_of(&db, 0xAAAAAAAA), Some(now - 30 * 3600));
+
+        db.record_node_heard(0xAAAAAAAA, "", "", true, Some(now))
+            .unwrap();
+        let nodes = db.dashboard_nodes(0, MqttFilter::All).unwrap();
+        assert!(nodes[0].via_mqtt);
+        // MQTT hearings never move last_rf_seen.
+        assert_eq!(last_rf_seen_of(&db, 0xAAAAAAAA), Some(now - 30 * 3600));
+
+        // The next RF hearing flips it back.
+        db.record_node_heard(0xAAAAAAAA, "", "", false, Some(now))
+            .unwrap();
+        let nodes = db.dashboard_nodes(0, MqttFilter::All).unwrap();
+        assert!(!nodes[0].via_mqtt);
+        assert_eq!(last_rf_seen_of(&db, 0xAAAAAAAA), Some(now));
+    }
+
+    #[test]
+    fn test_mqtt_only_node_never_gets_last_rf_seen() {
+        let db = setup_db();
+        db.record_node_heard(0xAAAAAAAA, "A", "Alice", true, Some(Utc::now().timestamp()))
+            .unwrap();
+        assert_eq!(last_rf_seen_of(&db, 0xAAAAAAAA), None);
+        assert!(db
+            .recent_rf_nodes_missing_hops(3600, None, 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_probe_eligibility_uses_last_rf_seen() {
+        let db = setup_db();
+        let now = Utc::now().timestamp();
+        // Recently active on MQTT only (fresh last_seen), RF long ago.
+        db.record_node_heard(0xAAAAAAAA, "A", "Alice", false, Some(now - 7200))
+            .unwrap();
+        db.record_node_heard(0xAAAAAAAA, "", "", true, Some(now))
+            .unwrap();
+        // Heard by RF a minute ago.
+        db.record_node_heard(0xBBBBBBBB, "B", "Bob", false, Some(now - 60))
+            .unwrap();
+        assert_eq!(
+            db.recent_rf_nodes_missing_hops(3600, None, 10).unwrap(),
+            vec![0xBBBBBBBB]
+        );
+    }
+
+    #[test]
+    fn test_ensure_node_keeps_flags_and_timestamps() {
+        let db = setup_db();
+        let now = Utc::now().timestamp();
+        db.record_node_heard(0xAAAAAAAA, "", "", false, Some(now - 500))
+            .unwrap();
+        db.ensure_node(0xAAAAAAAA, "A", "Alice").unwrap();
+        assert_eq!(db.node_last_seen(0xAAAAAAAA).unwrap(), Some(now - 500));
+        assert_eq!(last_rf_seen_of(&db, 0xAAAAAAAA), Some(now - 500));
+        assert_eq!(
+            db.node_names(0xAAAAAAAA).unwrap(),
+            ("A".into(), "Alice".into())
+        );
+        assert_eq!(db.node_last_seen(0xBBBBBBBB).unwrap(), None);
+    }
+
+    #[test]
+    fn test_last_rf_seen_migration_seeds_from_packets() {
+        let dir = std::env::temp_dir().join(format!("meshenger-mig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE nodes (
+                    node_id INTEGER PRIMARY KEY, short_name TEXT NOT NULL DEFAULT '',
+                    long_name TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL, last_welcomed INTEGER, latitude REAL,
+                    longitude REAL, via_mqtt INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE packets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL,
+                    from_node INTEGER NOT NULL, to_node INTEGER, channel INTEGER NOT NULL,
+                    text TEXT NOT NULL, direction TEXT NOT NULL,
+                    via_mqtt INTEGER NOT NULL DEFAULT 0, rssi INTEGER, snr REAL,
+                    hop_count INTEGER, hop_start INTEGER, mesh_packet_id INTEGER,
+                    packet_type TEXT NOT NULL DEFAULT 'text');
+                 INSERT INTO nodes (node_id, first_seen, last_seen) VALUES (1, 10, 20), (2, 10, 20);
+                 INSERT INTO packets (timestamp, from_node, channel, text, direction, via_mqtt)
+                 VALUES (100, 1, 0, '', 'in', 0), (200, 1, 0, '', 'in', 1), (150, 1, 0, '', 'in', 0);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(last_rf_seen_of(&db, 1), Some(150));
+        assert_eq!(last_rf_seen_of(&db, 2), None);
+        // Reopening is idempotent.
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(last_rf_seen_of(&db, 1), Some(150));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_node_absent_counts_recent_welcome() {
+        let db = setup_db();
+        let now = Utc::now().timestamp();
+        db.record_node_heard(0xAAAAAAAA, "A", "Alice", false, Some(now - 100 * 3600))
+            .unwrap();
+        assert!(db.is_node_absent(0xAAAAAAAA, 48).unwrap());
+        db.mark_welcomed(0xAAAAAAAA).unwrap();
+        assert!(!db.is_node_absent(0xAAAAAAAA, 48).unwrap());
     }
 
     // --- Dashboard query tests ---

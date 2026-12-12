@@ -122,6 +122,114 @@ impl Bot {
             .ok()
     }
 
+    /// Refreshes `last_seen` for an undecodable (e.g. encrypted on another key) packet,
+    /// but only for a node that is known and not absent: an absent node must reach
+    /// `record_live_node` with its old `last_seen` so it can be welcomed back.
+    fn touch_known_node(&self, my_node_id: u32, mesh_packet: &protobufs::MeshPacket) {
+        let node_id = mesh_packet.from;
+        if node_id == 0 || node_id == my_node_id {
+            return;
+        }
+        let known = matches!(self.db.node_last_seen(node_id), Ok(Some(_)));
+        let absent = self
+            .db
+            .is_node_absent(node_id, self.config.welcome.absence_threshold_hours)
+            .unwrap_or(true);
+        if known && !absent {
+            self.record_heard(node_id, "", "", mesh_packet.via_mqtt);
+        }
+    }
+
+    fn record_heard(&self, node_id: u32, short_name: &str, long_name: &str, via_mqtt: bool) {
+        if let Err(e) = self.db.record_node_heard(
+            node_id,
+            short_name,
+            long_name,
+            via_mqtt,
+            Some(Utc::now().timestamp()),
+        ) {
+            log::error!("Failed to record node !{:08x}: {}", node_id, e);
+        }
+    }
+
+    /// Keeps the node table in step with live traffic. The config handshake is the only
+    /// time the firmware sends NodeInfo frames, so without this the table freezes.
+    ///
+    /// Welcome modules judge "new" and "returning" from the stored row, so the row is read
+    /// before it is touched: a node that is unknown, or whose previous `last_seen` is past
+    /// the absence threshold, gets a NodeDiscovered dispatch (at most one per hour) and
+    /// only then has its row written. During the startup grace period such a node is
+    /// deferred and left untouched, so it still looks new or absent when the deferred
+    /// event is dispatched.
+    async fn record_live_node(
+        &self,
+        my_node_id: u32,
+        mesh_packet: &protobufs::MeshPacket,
+        user: Option<&protobufs::User>,
+    ) {
+        let node_id = mesh_packet.from;
+        if node_id == 0 || node_id == my_node_id {
+            return;
+        }
+        let via_mqtt = mesh_packet.via_mqtt;
+        let (short_name, long_name) = match user {
+            Some(u) => (u.short_name.as_str(), u.long_name.as_str()),
+            None => ("", ""),
+        };
+
+        let known = match self.db.node_last_seen(node_id) {
+            Ok(prev) => prev.is_some(),
+            Err(e) => {
+                log::error!("Failed to read node !{:08x}: {}", node_id, e);
+                return;
+            }
+        };
+        let needs_greeting = !known
+            || self
+                .db
+                .is_node_absent(node_id, self.config.welcome.absence_threshold_hours)
+                .unwrap_or(false);
+
+        if needs_greeting {
+            let in_grace_period = self
+                .startup_state
+                .in_grace_period(self.config.bot.startup_grace_secs);
+            let allowed = self.live_discovery.allow(node_id);
+            if in_grace_period && !allowed {
+                // A deferred event already holds this node.
+                return;
+            }
+            if allowed {
+                let (stored_short, stored_long) = self.db.node_names(node_id).unwrap_or_default();
+                let pick = |new: &str, stored: String| {
+                    if new.is_empty() {
+                        stored
+                    } else {
+                        new.to_string()
+                    }
+                };
+                let event = MeshEvent::NodeDiscovered {
+                    node_id,
+                    long_name: pick(long_name, stored_long),
+                    short_name: pick(short_name, stored_short),
+                    via_mqtt,
+                };
+                if in_grace_period {
+                    log::debug!(
+                        "Deferring event dispatch for !{:08x} (startup grace period)",
+                        node_id
+                    );
+                    self.startup_state
+                        .defer_event(event, Some(Utc::now().timestamp()));
+                    return;
+                }
+                self.dispatch_event_to_modules(&event, my_node_id).await;
+            }
+        }
+
+        self.record_heard(node_id, short_name, long_name, via_mqtt);
+    }
+
     pub(super) async fn handle_mesh_packet(
         &self,
         my_node_id: u32,
@@ -138,8 +246,19 @@ impl Bot {
 
         let data = match &mesh_packet.payload_variant {
             Some(mesh_packet::PayloadVariant::Decoded(data)) => data,
-            _ => return false,
+            _ => {
+                self.touch_known_node(my_node_id, mesh_packet);
+                return false;
+            }
         };
+
+        let user: Option<protobufs::User> = if data.portnum() == protobufs::PortNum::NodeinfoApp {
+            meshtastic::Message::decode(data.payload.as_slice()).ok()
+        } else {
+            None
+        };
+        self.record_live_node(my_node_id, mesh_packet, user.as_ref())
+            .await;
 
         let (rssi, snr, hop_count, hop_start) = Self::rf_metadata(mesh_packet);
         let to_node = if mesh_packet.to == 0 {
@@ -327,6 +446,17 @@ impl Bot {
                     hop_count,
                     hop_start,
                     "neighborinfo",
+                );
+            }
+            protobufs::PortNum::NodeinfoApp => {
+                self.log_incoming_packet(
+                    mesh_packet,
+                    to_node,
+                    rssi,
+                    snr,
+                    hop_count,
+                    hop_start,
+                    "nodeinfo",
                 );
             }
             protobufs::PortNum::RoutingApp => {
