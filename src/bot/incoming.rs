@@ -191,40 +191,44 @@ impl Bot {
                 .unwrap_or(false);
 
         if needs_greeting {
+            // A deferred event holds this node until the grace period ends. The row stays
+            // untouched so the node still looks new or absent when it is dispatched.
+            if self.startup_state.has_deferred(node_id) {
+                self.startup_state
+                    .patch_deferred_names(node_id, short_name, long_name);
+                return;
+            }
             let in_grace_period = self
                 .startup_state
                 .in_grace_period(self.config.bot.startup_grace_secs);
-            let allowed = self.live_discovery.allow(node_id);
-            if in_grace_period && !allowed {
-                // A deferred event already holds this node.
+            if !in_grace_period && !self.live_discovery.allow(node_id) {
+                // Writing the row here would make the node look known without a greeting.
                 return;
             }
-            if allowed {
-                let (stored_short, stored_long) = self.db.node_names(node_id).unwrap_or_default();
-                let pick = |new: &str, stored: String| {
-                    if new.is_empty() {
-                        stored
-                    } else {
-                        new.to_string()
-                    }
-                };
-                let event = MeshEvent::NodeDiscovered {
-                    node_id,
-                    long_name: pick(long_name, stored_long),
-                    short_name: pick(short_name, stored_short),
-                    via_mqtt,
-                };
-                if in_grace_period {
-                    log::debug!(
-                        "Deferring event dispatch for !{:08x} (startup grace period)",
-                        node_id
-                    );
-                    self.startup_state
-                        .defer_event(event, Some(Utc::now().timestamp()));
-                    return;
+            let (stored_short, stored_long) = self.db.node_names(node_id).unwrap_or_default();
+            let pick = |new: &str, stored: String| {
+                if new.is_empty() {
+                    stored
+                } else {
+                    new.to_string()
                 }
-                self.dispatch_event_to_modules(&event, my_node_id).await;
+            };
+            let event = MeshEvent::NodeDiscovered {
+                node_id,
+                long_name: pick(long_name, stored_long),
+                short_name: pick(short_name, stored_short),
+                via_mqtt,
+            };
+            if in_grace_period {
+                log::debug!(
+                    "Deferring event dispatch for !{:08x} (startup grace period)",
+                    node_id
+                );
+                self.startup_state
+                    .defer_event(event, Some(Utc::now().timestamp()));
+                return;
             }
+            self.dispatch_event_to_modules(&event, my_node_id).await;
         }
 
         self.record_heard(node_id, short_name, long_name, via_mqtt);

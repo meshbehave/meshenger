@@ -43,6 +43,34 @@ impl StartupState {
             .push(DeferredNode { event, heard_at });
     }
 
+    pub(super) fn has_deferred(&self, node_id: u32) -> bool {
+        self.deferred_events.lock().unwrap().iter().any(
+            |d| matches!(&d.event, MeshEvent::NodeDiscovered { node_id: id, .. } if *id == node_id),
+        )
+    }
+
+    /// Fills in names learned after the event was deferred; empty names are ignored.
+    pub(super) fn patch_deferred_names(&self, node_id: u32, short: &str, long: &str) {
+        for d in self.deferred_events.lock().unwrap().iter_mut() {
+            if let MeshEvent::NodeDiscovered {
+                node_id: id,
+                long_name,
+                short_name,
+                ..
+            } = &mut d.event
+            {
+                if *id == node_id {
+                    if !long.is_empty() {
+                        *long_name = long.to_string();
+                    }
+                    if !short.is_empty() {
+                        *short_name = short.to_string();
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn take_deferred(&self) -> Vec<DeferredNode> {
         let mut deferred = self.deferred_events.lock().unwrap();
         std::mem::take(&mut *deferred)

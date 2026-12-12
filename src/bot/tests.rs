@@ -701,6 +701,36 @@ mod live_nodes {
     }
 
     #[tokio::test]
+    async fn deferred_node_takes_names_from_later_nodeinfo() {
+        let bot = bot_with_welcome(3600);
+        bot.startup_state.mark_connected_and_reset();
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        bot.handle_mesh_packet(1, &nodeinfo("ALC", "Alice", 2))
+            .await;
+        assert!(bot.db.node_last_seen(NODE).unwrap().is_none());
+
+        bot.dispatch_deferred_events(1).await;
+        assert_eq!(texts(&bot), vec!["Welcome, Alice!".to_string()]);
+        assert_eq!(
+            bot.db.node_names(NODE).unwrap(),
+            ("ALC".to_string(), "Alice".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn welcome_survives_a_reconnect_that_drops_the_deferred_event() {
+        let bot = bot_with_welcome(1);
+        bot.startup_state.mark_connected_and_reset();
+        bot.handle_mesh_packet(1, &telemetry(1)).await;
+        bot.startup_state.mark_connected_and_reset();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        bot.handle_mesh_packet(1, &telemetry(2)).await;
+        bot.handle_mesh_packet(1, &telemetry(3)).await;
+        assert_eq!(texts(&bot), vec!["Welcome, friend!".to_string()]);
+    }
+
+    #[tokio::test]
     async fn returning_node_gets_welcome_back_exactly_once() {
         let bot = bot_with_welcome(0);
         let now = Utc::now().timestamp();
