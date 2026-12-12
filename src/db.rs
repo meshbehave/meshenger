@@ -376,8 +376,8 @@ impl Db {
                 last_rf_seen = CASE WHEN ?6 = 0 AND ?4 IS NOT NULL
                                     THEN MAX(COALESCE(last_rf_seen, 0), ?4)
                                     ELSE last_rf_seen END,
-                via_mqtt   = CASE WHEN ?6 = 0 THEN 0
-                                  WHEN last_rf_seen IS NULL OR last_rf_seen < ?5 - ?7 THEN 1
+                via_mqtt   = CASE WHEN ?6 = 0 AND ?4 IS NOT NULL AND ?4 >= ?5 - ?7 THEN 0
+                                  WHEN ?6 = 1 AND (last_rf_seen IS NULL OR last_rf_seen < ?5 - ?7) THEN 1
                                   ELSE via_mqtt END",
             params![
                 node_id as i64,
@@ -2241,6 +2241,24 @@ mod tests {
         let nodes = db.dashboard_nodes(0, MqttFilter::All).unwrap();
         assert!(!nodes[0].via_mqtt);
         assert_eq!(last_rf_seen_of(&db, 0xAAAAAAAA), Some(now));
+    }
+
+    #[test]
+    fn test_stale_rf_nodeinfo_does_not_clear_mqtt_flag() {
+        let db = setup_db();
+        let now = Utc::now().timestamp();
+        db.record_node_heard(0xAAAAAAAA, "A", "Alice", false, Some(now - 5 * 24 * 3600))
+            .unwrap();
+        db.record_node_heard(0xAAAAAAAA, "", "", true, Some(now))
+            .unwrap();
+
+        // A config dump replays the node with an old last_heard, or none at all.
+        db.record_node_heard(0xAAAAAAAA, "", "", false, Some(now - 5 * 24 * 3600))
+            .unwrap();
+        db.record_node_heard(0xAAAAAAAA, "", "", false, None)
+            .unwrap();
+        let nodes = db.dashboard_nodes(0, MqttFilter::All).unwrap();
+        assert!(nodes[0].via_mqtt);
     }
 
     #[test]
